@@ -95,8 +95,37 @@ namespace SolidWorksAssetExporter.Core
                     plan.Roots.Add(BuildNode(child, null, root.Source.WorldTransform, assemblyUuid, meshFormat, exportProject));
             }
 
+            if (exportProject)
+            {
+                var structures = new List<ExportNode>();
+                var labFromWorld = (root.Source.WorldTransform ?? Matrix4.Identity).InverseRigid();
+                MoveLabStructures(plan.Roots, labFromWorld, structures);
+                foreach (var structure in structures.OrderBy(node => node.Source.InstancePath ?? node.Source.InstanceId, StringComparer.OrdinalIgnoreCase))
+                    plan.Roots.Add(structure);
+            }
+
             ExportPlanValidator.Validate(plan);
             return plan;
+        }
+
+        private static void MoveLabStructures(IList<ExportNode> nodes, Matrix4 labFromWorld, ICollection<ExportNode> structures)
+        {
+            for (var index = nodes.Count - 1; index >= 0; index--)
+            {
+                var node = nodes[index];
+                if (!string.IsNullOrEmpty(node.ParentId) && ExportPlanValidator.IsStructureAsset(node))
+                {
+                    node.ParentId = string.Empty;
+                    node.Pose = Pose.FromTransform(labFromWorld.Multiply(node.Source.WorldTransform ?? Matrix4.Identity));
+                    nodes.RemoveAt(index);
+                    structures.Add(node);
+                    continue;
+                }
+                if (node.Children.Count != 0)
+                    MoveLabStructures(node.Children, labFromWorld, structures);
+                if (node.Kind == ExportNodeKind.Group && node.Children.Count == 0)
+                    nodes.RemoveAt(index);
+            }
         }
 
         private static ExportNode BuildNode(ScanNode scan, string parentId, Matrix4 parentWorld,
@@ -160,6 +189,13 @@ namespace SolidWorksAssetExporter.Core
 
     public static class ExportPlanValidator
     {
+        internal static bool IsStructureAsset(ExportNode node)
+        {
+            string assetClass;
+            return node.Kind == ExportNodeKind.Asset && node.Properties != null &&
+                node.Properties.TryGetValue(PropertyRules.AssetClass, out assetClass) && assetClass == "structure";
+        }
+
         public static void Validate(AssemblyExportPlan plan)
         {
             if (plan == null) throw new ArgumentNullException("plan");
@@ -171,6 +207,8 @@ namespace SolidWorksAssetExporter.Core
         {
             if (node == null) throw new ValidationException("导出树包含空节点。");
             if (!ids.Add(node.Id)) throw new ValidationException("导出树包含重复节点 ID: [" + node.Id + "]。");
+            if (exportProject && !string.IsNullOrEmpty(node.ParentId) && IsStructureAsset(node))
+                throw new ValidationException("Structure Asset 必须直接位于装配包根层。");
             if (node.Kind == ExportNodeKind.Group || node.Kind == ExportNodeKind.Workstation)
             {
                 var classificationSource = node.Source as ICadClassificationSource;

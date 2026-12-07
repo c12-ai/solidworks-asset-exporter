@@ -99,7 +99,7 @@ Agent 可通过 MCP 新增并保存承载关系、维护文件级接口和槽位
 - `movable`：机器人能够移动、抓取或转移的物体，通常设置为 `is_adjustable=false`。后续必须为其定义供 Tool attach 的抓取 Point。Tool 本身也可以属于 `movable`。
 - `robot`：执行机构。
 - `station`：整体固定、机器人不会搬运，但机器人会与其发生放置、取出、定位、加工或换装交互的 Asset，例如离心机、固定工位、支架适配器或快换支架。固定工位声明机械 `accepts_interfaces` 时，也要按真实的安装面、定位基准或紧固方式定义 `connection_interface`。
-- `structure`：机器人不能移动且不需要与之交互的结构，例如框架、护栏或纯支撑结构；可以设置 `is_adjustable=true`，表示其空间布局位置允许调整。
+- `structure`：框架、护栏、承托桌等固定结构。所有结构资产归 Lab 业务层。结构可作为显式承载父级，结构本身没有显式承载父级。可用 `is_adjustable=true` 表示布局位置允许调整。
 
 以上属性只描述机械工程师在设计阶段能够直接确定的 Asset 分类和接口能力。Position、Area、抓取 Point、TCP Point、设备交互 Point 等空间定义不在当前 Property Tab 中填写，后续直接定义在资产数据中。
 
@@ -118,10 +118,10 @@ Agent 可通过 MCP 新增并保存承载关系、维护文件级接口和槽位
 - `is_quick_changer=true` 时必须同时填写 `quick_changer_side`、`connection_interface` 和 `accepts_interfaces`。
 - `is_quick_changer_rack=true` 时必须使用 `class=station` 并填写 `accepts_interfaces`。
 - `class=robot` 的 `accepts_interfaces` 可留空。Robot 不能同时标记为 Tool、Fixture、快换盘或快换架。
-- 接口名称采用精确匹配并描述真实机械兼容性。螺栓法兰使用明确的孔数、螺纹和分度圆信息，例如 `法兰-4xM6-PCD30`；容纳类接口使用对象类型和决定兼容性的几何特征，例如 `试管-D20`，不单独使用容量名称。快换盘上下盘之间使用独立的快换配对接口名称。
+- 接口名称采用精确匹配并描述真实机械兼容性。螺栓法兰使用孔数、螺纹和分度圆等信息，例如 `法兰-4xM6-PCD30`。容纳类接口使用对象类型和决定兼容性的几何特征，例如 `试管-D20`。项目确认通用承托时可使用接口名 `any`，它只与同名 `any` 配对。快换盘上下盘之间使用独立的快换配对接口名称。
 - `is_adjustable=true` 只表示安装位姿可调，不表示 Asset 的所有机械或工艺参数均可调。
 
-安装角色由 `class` 和上述 `is_` 属性自动推导，不额外填写 role。业务规范要求连接同时满足“父级 `accepts_interfaces` 包含子级 `connection_interface`”和角色矩阵。允许的机械链路为 Robot→Tool、Robot→快换盘-上、快换盘-上→快换盘-下、快换盘-下→Tool、快换架→快换盘-下、快换架→Tool；禁止 Robot→快换盘-下、快换盘-上→Tool 和快换盘-下→快换盘-上。显式承载关系逐边校验接口、角色、单父级和无环约束。CAD 树保留原装配层级，机械承载关系单独保存。Robot 不作为本功能的关系端点。未使用的工具端快换组件应停放在快换架上。
+安装角色由 `class` 和上述 `is_` 属性自动推导，不额外填写 role。业务规范要求连接同时满足“父级 `accepts_interfaces` 包含子级 `connection_interface`”和角色矩阵。允许的机械链路为 Robot→Tool、Robot→快换盘-上、快换盘-上→快换盘-下、快换盘-下→Tool、快换架→快换盘-下、快换架→Tool；禁止 Robot→快换盘-下、快换盘-上→Tool 和快换盘-下→快换盘-上。显式承载关系逐边校验接口、角色、单父级和无环约束。SOLIDWORKS 保存原生装配树，装配包按业务归属组织结构资产，机械承载关系单独保存。Robot 不作为本功能的关系端点。未使用的工具端快换组件应停放在快换架上。
 
 填写示例：
 
@@ -131,11 +131,15 @@ Agent 可通过 MCP 新增并保存承载关系、维护文件级接口和槽位
 | 快换盘-上 | `movable` | `is_quick_changer=1`；`quick_changer_side=robot_side`；`connection_interface=法兰-4xM6-PCD30`；`accepts_interfaces=快换盘-A` |
 | 快换盘-下 | `movable` | `is_quick_changer=1`；`quick_changer_side=tool_side`；`connection_interface=快换盘-A`；`accepts_interfaces=法兰-4xM6-PCD30` |
 | 转移夹指 Tool | `movable` | `is_tool=1`；`is_fixture=1`；`connection_interface=法兰-4xM6-PCD30`；`accepts_interfaces=压滤瓶夹持接口` |
-| 快换支架 | `station` | `is_fixture=1`；`is_quick_changer_rack=1`；永久固定时 `connection_interface` 留空；`accepts_interfaces=快换盘-A`；`slots_num=2` |
+| 快换支架 | `station` | `is_fixture=1`、`is_quick_changer_rack=1`、`connection_interface=工作台安装面`、`accepts_interfaces=快换盘-A`、`slots_num=2` |
 | 10 ml 试管 | `movable` | `connection_interface=试管-D20` |
-| 固定试管架/支架适配器 | `station` | `is_fixture=1`；永久固定时 `connection_interface` 留空；`accepts_interfaces=试管支架-A` 或 `试管-D20` |
+| 固定试管架 | `station` | `is_fixture=1`、`connection_interface=工作台安装面`、`accepts_interfaces=试管-D20` |
+| 结构桌 | `structure` | 通用承托时设置 `connection_interface=any`、`accepts_interfaces=any` |
+| 桌上支架适配器 | `station` | 与结构桌配对时设置 `connection_interface=any`，按实际支架填写 `accepts_interfaces` |
 
 插件使用 `is_asset` 进行分类。普通资产及装配包缺少有效版本时从 v1 开始校验，插件在导出时保存最终版本。Robot 引用为 `asset_id="<robot-uuid>:<asset_version>"`，UUID 由文件级“设计目的”中的机器人名称生成。分类预览检查必填属性、布尔格式、快换侧别和角色所需接口，通过后将普通资产属性写入 manifest。
+
+新导出的资产 manifest 在 `properties.connection_interface` 和 `properties.accepts_interfaces` 中发布文件级自定义属性中的机械接口名称。接受接口保留英文分号分隔。资产 UUID 用于资产身份和承载端点引用。
 
 同一 `uuid + asset_version` 的原始指纹一致时直接复用；原始指纹不同但实际 STL 几何及文件级自定义属性语义一致时，也复用 Wanxiang 已注册的原始包。比较属性时，未设置与空文本等价；`is_tool`、`is_fixture`、`is_quick_changer`、`is_quick_changer_rack`、`is_adjustable`、`can_hold_contents`、`has_QRcode` 的未设置、`0`、`false`、`no` 统一视为 false。若几何或非默认的发布属性变化，则拒绝用同一个版本号覆盖，必须提升 `asset_version`。Asset 注册信息以 Wanxiang 注册表为准；本地 Asset 地址由输出根目录、UUID 和版本确定，每个版本目录中的 manifest 是该 Asset 的文件与哈希记录。
 
@@ -272,11 +276,17 @@ Asset、装配包几何节点都是叶节点；Group 没有 mesh。装配包几�
 
 ### 装配包上传后自动提交解析
 
-同时启用装配包导出和导出后上传时，可以勾选“上传装配包后自动提交解析”。此选项默认关闭。填写“解析服务地址”和“装配提供方令牌”，再在“Wanxiang 项目”中选择“项目编号”或“项目名称”，填入与现有项目匹配的值。解析服务地址单独配置。提供方令牌与数据服务 API key 分开保存，由当前 Windows 用户的 DPAPI 加密。
+同时启用装配包导出和导出后上传时，可以勾选“上传装配包后自动提交解析”。此选项默认关闭。填写 239 的解析服务根地址、装配提供方令牌和 Wanxiang 项目编号。原来使用项目名称的配置需改填该项目的编号。提供方令牌与 Data Service API key 分开保存，由当前 Windows 用户的 DPAPI 加密。
 
-装配包上传成功后，插件调用解析服务的 `POST /api/v1/integrations/assembly-packages/events` 提交 v2 事件。请求携带装配 UUID、版本、项目和 ZIP 内 `export-report.json` 原始字节的 SHA-256。相同装配版本、报告和项目选择会生成相同的 `event_id`，临时网络或服务故障时会用同一事件有限重试。
+#### 发布顺序
 
-HTTP `202` 表示解析任务已受理。导出窗口会显示任务 ID 和事件 ID，解析由服务端后台执行。通知失败时，导出窗口分别显示上传成功和解析提交失败，上传日志保留失败信息。
+1. Data Service 先确认所有引用资产版本及装配包上传成功。
+2. 启用自动提交时，插件向 239 发送 `POST /api/v1/integrations/assembly-packages/preflights`，对已上传的确切装配 UUID 与版本预检。预检 HTTP `202` 表示请求已受理。插件等待预检结论 `pass` 再提交解析通知。`reject`、`needs_review` 或预检调用失败时，上传结果和日志会记录已有的预检 ID、状态和检查发现，已上传文件保留。
+3. 预检通过后，插件调用 `POST /api/v1/integrations/assembly-packages/events` 提交 v2 事件。请求携带装配 UUID、版本、项目编号及 ZIP 内 `export-report.json` 原始字节的 SHA-256。相同装配版本、报告和项目编号会生成相同的 `event_id`。临时网络或服务故障时，插件会用同一事件有限重试。
+
+上传结果、239 预检结果和解析通知结果分别记录。解析通知返回 HTTP `202` 时，表示后台任务已受理，导出窗口会显示任务 ID 和事件 ID。普通上传保持自动提交选项关闭。 [MCP 发布说明](docs/MCP.md#wanxiang-发布与-239-预检)
+
+已经上传的装配包可用 MCP `asset_upload_preflight` 独立提交 239 预检。该工具用 Data Service 中确切版本的导出报告计算摘要，只创建或复用预检记录。
 
 ## 构建与测试
 

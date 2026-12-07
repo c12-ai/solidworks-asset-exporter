@@ -30,7 +30,13 @@ namespace SolidWorksAssetExporter.Core.Tests
                 True(tools.Any(tool => Equals(tool["name"], "binding_add")));
                 True(tools.Any(tool => Equals(tool["name"], "asset_update_interfaces")));
                 True(tools.Any(tool => Equals(tool["name"], "asset_export")));
-                Equal(17, tools.Count);
+                Equal(18, tools.Count);
+                var preflight = tools.Single(tool => Equals(tool["name"], "asset_upload_preflight"));
+                Equal(false, McpProtocol.Object(preflight["annotations"])["readOnlyHint"]);
+                var preflightSchema = McpProtocol.Object(preflight["inputSchema"]);
+                True(((object[])preflightSchema["required"]).SequenceEqual(new object[] { "assembly_uuid", "assembly_version" }));
+                var preflightProperties = McpProtocol.Object(preflightSchema["properties"]);
+                True(preflightProperties.ContainsKey("project_code") && preflightProperties.ContainsKey("idempotency_key"));
                 var copyPlan = tools.Single(tool => Equals(tool["name"], "binding_duplicate_plan"));
                 var copyApply = tools.Single(tool => Equals(tool["name"], "binding_duplicate_apply"));
                 Equal(true, McpProtocol.Object(copyPlan["annotations"])["readOnlyHint"]);

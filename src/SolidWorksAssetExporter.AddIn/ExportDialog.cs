@@ -40,11 +40,11 @@ namespace SolidWorksAssetExporter.AddIn
         private readonly CheckBox _notifyParser = new CheckBox();
         private readonly TextBox _parserUrl = new TextBox();
         private readonly TextBox _parserToken = new TextBox();
-        private readonly ComboBox _parserProjectType = new ComboBox();
         private readonly TextBox _parserProject = new TextBox();
         private readonly TableLayoutPanel _parserOptions = new TableLayoutPanel();
         private readonly RowStyle _parserOptionsRow = new RowStyle(SizeType.Absolute, 0);
         private bool _parserTokenChanged;
+        private string _legacyParserProjectName;
         private Button _projectBrowse;
         private AnalysisResult _analysis;
         private WanxiangRegistrySnapshot _previewRegistry;
@@ -153,7 +153,7 @@ namespace SolidWorksAssetExporter.AddIn
 
         private void AddParserOptions(TableLayoutPanel layout)
         {
-            _notifyParser.Text = "上传装配包后自动提交解析";
+            _notifyParser.Text = "上传后自查，通过后提交解析";
             _notifyParser.AutoSize = true;
             _notifyParser.Dock = DockStyle.Fill;
             _notifyParser.CheckedChanged += delegate { UpdateParserControls(); };
@@ -181,20 +181,10 @@ namespace SolidWorksAssetExporter.AddIn
             _parserToken.TextChanged += delegate { _parserTokenChanged = true; };
             _parserOptions.Controls.Add(_parserToken, 1, 1);
 
-            AddLabel(_parserOptions, "Wanxiang 项目", 2);
-            var project = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty, ColumnCount = 2, RowCount = 1 };
-            project.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 108));
-            project.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            _parserProjectType.DropDownStyle = ComboBoxStyle.DropDownList;
-            _parserProjectType.Items.AddRange(new object[] { "项目编号", "项目名称" });
-            _parserProjectType.SelectedIndex = 0;
-            _parserProjectType.Dock = DockStyle.Fill;
-            _parserProjectType.AccessibleName = "项目匹配方式";
+            AddLabel(_parserOptions, "Wanxiang 项目编号", 2);
             _parserProject.Dock = DockStyle.Fill;
-            _parserProject.AccessibleName = "项目编号或名称";
-            project.Controls.Add(_parserProjectType, 0, 0);
-            project.Controls.Add(_parserProject, 1, 0);
-            _parserOptions.Controls.Add(project, 1, 2);
+            _parserProject.AccessibleName = "项目编号";
+            _parserOptions.Controls.Add(_parserProject, 1, 2);
 
             layout.Controls.Add(_parserOptions, 0, 10);
             layout.SetColumnSpan(_parserOptions, 3);
@@ -231,10 +221,8 @@ namespace SolidWorksAssetExporter.AddIn
                 _apiKey.Text = _apiKeyStore.Load();
                 _saveRegistryLocally.Checked = settings.SaveRegistryLocally;
                 _parserUrl.Text = settings.AssemblyParserBaseUrl ?? string.Empty;
-                var useProjectName = string.IsNullOrWhiteSpace(settings.AssemblyParserProjectCode) &&
-                    !string.IsNullOrWhiteSpace(settings.AssemblyParserProjectName);
-                _parserProjectType.SelectedIndex = useProjectName ? 1 : 0;
-                _parserProject.Text = (useProjectName ? settings.AssemblyParserProjectName : settings.AssemblyParserProjectCode) ?? string.Empty;
+                _legacyParserProjectName = settings.AssemblyParserProjectName;
+                _parserProject.Text = settings.AssemblyParserProjectCode ?? string.Empty;
                 _notifyParser.Checked = settings.NotifyAssemblyParser;
                 _lastUploadLogPath = WanxiangUploadLog.FindLatest();
                 _viewUploadLog.Enabled = !string.IsNullOrWhiteSpace(_lastUploadLogPath);
@@ -259,8 +247,8 @@ namespace SolidWorksAssetExporter.AddIn
                 NotifyAssemblyParser = _notifyParser.Checked,
                 AssemblyParserBaseUrl = _parserUrl.Text.Trim(),
                 AssemblyParserProviderToken = _parserToken.Text.Trim(),
-                AssemblyParserProjectCode = _parserProjectType.SelectedIndex == 0 ? _parserProject.Text : null,
-                AssemblyParserProjectName = _parserProjectType.SelectedIndex == 1 ? _parserProject.Text.Trim() : null
+                AssemblyParserProjectCode = _parserProject.Text,
+                AssemblyParserProjectName = string.IsNullOrWhiteSpace(_parserProject.Text) ? _legacyParserProjectName : null
             };
         }
 
@@ -381,11 +369,8 @@ namespace SolidWorksAssetExporter.AddIn
             }
             var details = _analysis.Preview;
             if (settings.NotifyAssemblyParser && settings.UploadAfterExport && settings.ExportProject)
-            {
-                var useProjectName = string.IsNullOrWhiteSpace(settings.AssemblyParserProjectCode);
-                details += "\r\n\r\n解析服务：" + settings.AssemblyParserBaseUrl + "\r\nWanxiang 项目" +
-                    (useProjectName ? "名称：" + settings.AssemblyParserProjectName : "编号：" + settings.AssemblyParserProjectCode);
-            }
+                details += "\r\n\r\n上传后先运行万象自查，通过后提交解析。\r\n服务地址 " +
+                    settings.AssemblyParserBaseUrl + "\r\nWanxiang 项目编号 " + settings.AssemblyParserProjectCode;
             if (ShowDetails(Text, "确认执行以下导出？", details, "确认导出") != DialogResult.OK) return;
             var localCompleted = false;
             try
@@ -431,20 +416,35 @@ namespace SolidWorksAssetExporter.AddIn
                     upload.RemoteRegistryPath, upload.UploadLogPath);
                 var parseFailed = upload != null && !string.IsNullOrWhiteSpace(upload.AssemblyParseError);
                 var parseAccepted = upload != null && !string.IsNullOrWhiteSpace(upload.AssemblyParseJobId);
+                var preflight = upload == null ? null : upload.AssemblyPreflight;
+                var preflightError = upload == null ? null : upload.AssemblyPreflightError;
+                var preflightHeld = !string.IsNullOrEmpty(preflightError) || preflight != null && !preflight.Passed;
+                if (preflight != null)
+                    uploadText += "\r\n装配包自查 " + (preflight.Verdict ?? preflight.Status) +
+                        "\r\n自查 ID " + (preflight.PreflightId ?? "待确认") + "\r\n幂等键 " + preflight.IdempotencyKey;
+                if (preflightHeld) uploadText += "\r\n解析通知待提交。";
                 if (parseFailed) uploadText += "\r\n解析通知失败：" + upload.AssemblyParseError;
                 else if (parseAccepted) uploadText += "\r\nWanxiang 已受理解析任务 " + upload.AssemblyParseJobId +
                     "\r\n事件 ID：" + upload.AssemblyParseEventId;
                 var localBackupText = completion.LocalPackageBackups.Count == 0 ? "无" :
                     completion.LocalPackageBackups.Count + " 个（保存在 Asset 根目录的 .local-package-backups 中）";
-                MessageBox.Show(this, string.Format("导出完成。\r\nassembly_package: {0}\r\n新建 Asset: {1}\r\n复用 Asset: {2}\r\nassembly_package 复用: {3}\r\n本地冲突包备份: {4}\r\n远端上传: {5}",
+                var resultText = string.Format("导出完成。\r\nassembly_package: {0}\r\n新建 Asset: {1}\r\n复用 Asset: {2}\r\nassembly_package 复用: {3}\r\n本地冲突包备份: {4}\r\n远端上传: {5}",
                     settings.ExportProject ? completion.ProjectDirectory : "未选择导出",
                     completion.CreatedAssets, completion.ReusedAssets,
-                    settings.ExportProject ? (completion.ProjectReused ? "是" : "否") : "不适用", localBackupText, uploadText),
-                    Text, MessageBoxButtons.OK, parseFailed ? MessageBoxIcon.Warning : MessageBoxIcon.Information);
+                    settings.ExportProject ? (completion.ProjectReused ? "是" : "否") : "不适用", localBackupText, uploadText);
+                if (preflightHeld)
+                {
+                    var findings = preflight == null ? preflightError : Mcp.McpProtocol.Json().Serialize(preflight);
+                    ShowDetails("装配包自查结果", "文件已上传，请检查万象返回的自查结果。", resultText + "\r\n\r\n" + findings);
+                }
+                else
+                    MessageBox.Show(this, resultText, Text, MessageBoxButtons.OK,
+                        parseFailed ? MessageBoxIcon.Warning : MessageBoxIcon.Information);
                 _analysis = null; _export.Enabled = false;
-                _status.Text = parseFailed ? "上传完成，解析通知失败。请查看上传日志。" :
+                _status.Text = preflightHeld ? "文件上传完成，解析通知待提交。" :
+                    parseFailed ? "上传完成，解析通知失败。请查看上传日志。" :
                     parseAccepted ? "上传完成，Wanxiang 已受理解析任务。" : "导出完成。";
-                _status.ForeColor = parseFailed ? Color.DarkRed : Color.DarkGreen;
+                _status.ForeColor = parseFailed || preflightHeld ? Color.DarkRed : Color.DarkGreen;
                 _status.Refresh();
             }
             catch (OperationCanceledException)

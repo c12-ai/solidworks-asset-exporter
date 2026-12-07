@@ -77,9 +77,6 @@ namespace SolidWorksAssetExporter.AddIn
             var children = group.Item2.Select(operation.Resolve).ToArray();
             if (children.Any(child => child.Id == parent.Id))
                 throw new ValidationException("承载关系不能指向自身。");
-            if (children.Any(child => PropertyValue(child.Properties, PropertyRules.AssetClass) == "structure"))
-                throw new ValidationException("自动建立承载关系时，structure 子资产直接归 Lab。需要显式例外时请使用 binding_add。");
-
             var endpoints = new[] { parent }.Concat(children).ToArray();
             var sources = endpoints.GroupBy(node => ((SwCadNode)node.Source).SourcePath, StringComparer.OrdinalIgnoreCase)
                 .ToDictionary(grouped => grouped.Key, grouped => new BindingSourceChange(grouped.First(), _propertyBackupRoot),

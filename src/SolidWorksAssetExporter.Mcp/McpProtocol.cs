@@ -104,7 +104,9 @@ namespace SolidWorksAssetExporter.Mcp
             new McpTool("asset_export_preview", "只读检查活动装配的导出计划和版本。使用插件已保存的目录和 Wanxiang 配置。", true,
                 Target, "export_project:boolean"),
             new McpTool("asset_export", "维护版本、重新校验并导出资产。export_project 默认使用插件设置。upload=true 时按插件设置上传至 Wanxiang。", false,
-                Target, "export_project:boolean", "upload:boolean")
+                Target, "export_project:boolean", "upload:boolean"),
+            new McpTool("asset_upload_preflight", "自查已上传至 Wanxiang Data Service 的装配包，返回自查报告。project_code 可使用插件已保存的项目编号。使用原 idempotency_key 可恢复同一次自查。", false,
+                new[] { "assembly_uuid:string", "assembly_version:integer" }, "project_code:string", "idempotency_key:string")
         };
 
         internal static string PipeName(int processId) { return "SolidWorksAssetExporter.Mcp.v1." + processId; }

@@ -201,8 +201,6 @@ namespace SolidWorksAssetExporter.AddIn
             var registry = registrySnapshot.Registry;
             var exportNames = ResolveAssetExportNames(assetNodes,
                 registry.Assets.Concat(AssetRegistryStore.LocalPackageNames(settings.AssetLibraryRoot)));
-            var acceptedAssets = plan.Relations.Relations.Where(relation => relation.Placement != null)
-                .ToLookup(relation => relation.Placement.ParentAssetUuid, relation => relation.Placement.ChildAssetUuid, StringComparer.Ordinal);
             var inspectionCache = new Dictionary<string, AssetInspection>(StringComparer.OrdinalIgnoreCase);
             using (var fileHashes = new FileFingerprintCache())
             {
@@ -251,7 +249,7 @@ namespace SolidWorksAssetExporter.AddIn
                         {
                             string name;
                             exportNames.TryGetValue(node.GeometryUuid, out name);
-                            inspection = InspectAsset(source, node, fileHashes, name, acceptedAssets[node.GeometryUuid]);
+                            inspection = InspectAsset(source, node, fileHashes, name);
                             inspectionCache.Add(cacheKey, inspection);
                         }
                         inspections.Add(inspection);
@@ -930,8 +928,7 @@ namespace SolidWorksAssetExporter.AddIn
                 .Select(group => new KeyValuePair<string, string>(group.Key, AssetName(PropertyRules.Merge(group.First().Source.Model)))), knownAssets);
         }
 
-        internal static Dictionary<string, string> PublishedAssetProperties(IDictionary<string, string> source, string uuid,
-            string name, IEnumerable<string> boundChildren)
+        internal static Dictionary<string, string> PublishedAssetProperties(IDictionary<string, string> source, string name)
         {
             var properties = new Dictionary<string, string>(source, StringComparer.OrdinalIgnoreCase);
             if (name != null) properties[PropertyRules.PartName] = name;
@@ -951,7 +948,15 @@ namespace SolidWorksAssetExporter.AddIn
                 properties.Remove(PropertyRules.AssetEngagement);
                 if (!string.IsNullOrWhiteSpace(engagement)) properties.Add(PropertyRules.AssetEngagement, engagement.Trim());
             }
-            properties[PropertyRules.ConnectionInterface] = uuid;
+            string connection;
+            if (properties.TryGetValue(PropertyRules.ConnectionInterface, out connection))
+            {
+                if (PropertyRules.IsContentsInterface(connection)) properties.Remove(PropertyRules.ConnectionInterface);
+                else properties[PropertyRules.ConnectionInterface] = PropertyRules.MechanicalConnectionInterface(connection);
+            }
+            string accepts;
+            if (properties.TryGetValue(PropertyRules.AcceptsInterfaces, out accepts))
+                properties[PropertyRules.AcceptsInterfaces] = string.Join(";", PropertyRules.MechanicalInterfaceNames(accepts));
             string legacy;
             if (properties.TryGetValue(PropertyRules.LegacyAcceptsInterface, out legacy) &&
                 (legacy ?? "").Split(';', '；').Any(PropertyRules.IsContentsInterface))
@@ -960,24 +965,18 @@ namespace SolidWorksAssetExporter.AddIn
                 if (mechanical.Count == 0) properties.Remove(PropertyRules.LegacyAcceptsInterface);
                 else properties[PropertyRules.LegacyAcceptsInterface] = string.Join(";", mechanical);
             }
-            string declared;
-            properties.TryGetValue(PropertyRules.AcceptsInterfaces, out declared);
-            var accepted = new HashSet<string>(boundChildren, StringComparer.Ordinal);
-            foreach (var value in PropertyRules.MechanicalInterfaceNames(declared))
-            {
-                Guid child;
-                if (Guid.TryParseExact(value, "D", out child)) accepted.Add(child.ToString("D"));
-            }
-            properties[PropertyRules.AcceptsInterfaces] = string.Join(";", accepted.OrderBy(child => child, StringComparer.Ordinal));
             return properties;
         }
 
         internal static string AssetContentFingerprint(string modelFingerprint, IEnumerable<string> drawingEntries,
             IDictionary<string, string> properties, bool canHoldContents)
         {
-            var material = Canonical.Join("asset-placement-uuid-v2", modelFingerprint, string.Join("\n", drawingEntries),
-                FileHash.Sha256Text(AssetName(properties)), properties[PropertyRules.ConnectionInterface],
-                properties[PropertyRules.AcceptsInterfaces], canHoldContents ? "1" : "0");
+            string connection, accepts, legacyAccepts;
+            properties.TryGetValue(PropertyRules.ConnectionInterface, out connection);
+            properties.TryGetValue(PropertyRules.AcceptsInterfaces, out accepts);
+            properties.TryGetValue(PropertyRules.LegacyAcceptsInterface, out legacyAccepts);
+            var material = Canonical.Join("asset-placement-interfaces-v3", modelFingerprint, string.Join("\n", drawingEntries),
+                FileHash.Sha256Text(AssetName(properties)), connection, accepts, legacyAccepts, canHoldContents ? "1" : "0");
             var slotType = PropertyRules.ReadAssetSlotType(properties);
             string assetEngagement;
             properties.TryGetValue(PropertyRules.AssetEngagement, out assetEngagement);
@@ -986,8 +985,7 @@ namespace SolidWorksAssetExporter.AddIn
             return FileHash.Sha256Text(material);
         }
 
-        private AssetInspection InspectAsset(SwCadNode source, ExportNode node, FileFingerprintCache fileHashes,
-            string name, IEnumerable<string> boundChildren)
+        private AssetInspection InspectAsset(SwCadNode source, ExportNode node, FileFingerprintCache fileHashes, string name)
         {
             var modelFiles = _packager.AssetModelFiles(source);
             var drawings = _drawings.FindDirectDrawingFiles(modelFiles);
@@ -998,7 +996,7 @@ namespace SolidWorksAssetExporter.AddIn
             var drawingEntries = drawings.Select(path => Canonical.Join(Path.GetFileName(path), fileHashes.Sha256(path)))
                 .OrderBy(value => value, StringComparer.OrdinalIgnoreCase);
             var version = int.Parse(node.AssetId.Substring(node.AssetId.LastIndexOf(':') + 1), CultureInfo.InvariantCulture);
-            var properties = PublishedAssetProperties(PropertyRules.Merge(source.Model), node.GeometryUuid, name, boundChildren);
+            var properties = PublishedAssetProperties(PropertyRules.Merge(source.Model), name);
             var canHoldContents = PropertyRules.ReadCanContain(properties);
             var fingerprint = AssetContentFingerprint(modelFingerprint, drawingEntries, properties, canHoldContents);
             return new AssetInspection
@@ -1029,6 +1027,11 @@ namespace SolidWorksAssetExporter.AddIn
                         return false;
                     }
                     var differingProperties = RegisteredPropertyDifferences(manifest.Properties, inspection.Properties);
+                    if (differingProperties.Count != 0)
+                    {
+                        inspection.SemanticMismatchReason = "文件级自定义属性不同：" + string.Join("、", differingProperties);
+                        return false;
+                    }
                     var stl = manifest.Files.FirstOrDefault(file =>
                         string.Equals(file.Path, "geometry/model.stl", StringComparison.OrdinalIgnoreCase));
                     if (stl == null)
@@ -1043,13 +1046,8 @@ namespace SolidWorksAssetExporter.AddIn
                         _geometry.ExportStl(inspection.Node, currentStl);
                     var geometryMatches = string.Equals(StlGeometryFingerprint.Compute(remoteStl),
                         StlGeometryFingerprint.Compute(currentStl), StringComparison.OrdinalIgnoreCase);
-                    if (differingProperties.Count != 0 || !geometryMatches)
-                        inspection.SemanticMismatchReason =
-                            (differingProperties.Count == 0 ? string.Empty :
-                                "文件级自定义属性不同：" + string.Join("、", differingProperties)) +
-                            (differingProperties.Count != 0 && !geometryMatches ? "；" : string.Empty) +
-                            (geometryMatches ? string.Empty : "STL 三角面不同");
-                    return differingProperties.Count == 0 && geometryMatches;
+                    if (!geometryMatches) inspection.SemanticMismatchReason = "STL 三角面不同";
+                    return geometryMatches;
                 }
             }
             finally

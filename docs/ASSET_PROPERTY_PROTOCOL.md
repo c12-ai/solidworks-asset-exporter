@@ -28,7 +28,7 @@
 | `movable` | 能够被机器人移动、抓取或转移的资产。 | 工具、夹指、快换盘、试管、可搬运试管架 |
 | `robot` | 提供运动执行能力的机器人。 | Hebe、Talos |
 | `station` | 整体固定、机器人不会搬运，但机器人会与其发生放置、取出、定位、加工或换装交互的资产。 | 离心机、分析仪、固定工位、支架适配器、快换支架 |
-| `structure` | 机器人不能移动且不需要与之交互的结构。 | 框架、护栏、纯支撑结构 |
+| `structure` | 归入 Lab 业务层的固定结构，显式承载关系可将其用作父级。 | 框架、护栏、承托桌 |
 
 `class` 与接口是两个独立维度。声明机械 `accepts_interfaces` 的资产须同时定义经核实的 `connection_interface`。固定工位的 `connection_interface` 可以用实际安装面、定位基准或紧固方式定义。是否另外建立显式承载关系仍取决于业务用途。
 
@@ -83,7 +83,9 @@ is_fixture = 1
 
 没有显式承载关系和机械 `accepts_interfaces` 时，普通资产（包括仅标记为 Fixture 的资产）和 Robot 可按用途留空接口。Tool 须填写 `connection_interface`，快换盘和快换架须填写两个接口字段。安装证据不足时记录具体缺项，保留已验证的机械接收接口。
 
-建立显式承载关系时，父级的接受接口列表必须包含子级的连接接口名称，并且名称须完全一致。
+建立显式承载关系时，父级的接受接口列表必须包含子级的连接接口名称。匹配区分大小写，既有移液器 Tool 等价名称按承载协议处理。 [实例承载关系协议](INSTANCE_BINDING_PROTOCOL.md)
+
+项目确认采用通用承托接口时，结构桌可填 `connection_interface=any`、`accepts_interfaces=any`，桌上的支架适配器填 `connection_interface=any`。匹配时 `any` 仅与同名 `any` 配对。
 
 ```text
 父级.accepts_interfaces
@@ -120,7 +122,7 @@ is_fixture = 1
 
 接口名称表示机械兼容性。两个对象接口名称相同，表示机械接口兼容，不表示它们的角色相同。
 
-上述机械接口名用于 SOLIDWORKS 内的绑定校验。资产导出清单使用 UUID 表示接口。`properties.connection_interface` 写入当前资产不带版本的 UUID。`properties.accepts_interfaces` 以分号分隔子资产 UUID，合并源属性已声明的 UUID 与当前装配中直接绑定的子资产 UUID。旧的机械接口名称不会被推断为某个子资产 UUID。
+资产 manifest 的 `properties.connection_interface` 和 `properties.accepts_interfaces` 使用 SOLIDWORKS 文件级自定义属性中的机械接口名称。接受接口沿用英文分号分隔。资产 UUID 继续用于资产身份和承载端点引用。所有 `class=structure` 的资产归 Lab 业务层，CAD 中的工位分组与业务承载关系分别维护。结构可作为承载父级，结构本身没有显式承载父级。
 
 机械接口候选名称由 Wanxiang 在线接口库集中维护。现有模型保存的接口名称继续作为精确匹配键。参见 [接口候选库](INTERFACE_CATALOG_GUIDE.md)。
 

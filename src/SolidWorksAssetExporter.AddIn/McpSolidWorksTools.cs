@@ -42,6 +42,15 @@ namespace SolidWorksAssetExporter.AddIn
                         : catalog.Load());
                     return new { interfaces = result.Names, source = result.Source, warning = result.Warning };
                 }
+                if (name == "asset_upload_preflight")
+                {
+                    var settings = LoadSettings();
+                    settings.AssemblyParserProviderToken = new AssemblyParserTokenStore().Load();
+                    var projectCode = (string)McpProtocol.Value(args, "project_code") ?? settings.AssemblyParserProjectCode;
+                    return await Task.Run(() => WanxiangExportUploader.PreflightUploadedAssembly(settings,
+                        (string)args["assembly_uuid"], (int)args["assembly_version"], projectCode,
+                        (string)McpProtocol.Value(args, "idempotency_key")));
+                }
                 var document = ActiveAssembly();
                 if (name == "assembly_context")
                     return new
