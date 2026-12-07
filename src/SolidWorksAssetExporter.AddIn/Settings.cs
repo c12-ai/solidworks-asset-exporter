@@ -73,12 +73,17 @@ namespace SolidWorksAssetExporter.AddIn
         public void ValidateAssemblyParser()
         {
             if (!NotifyAssemblyParser || !UploadAfterExport || !ExportProject) return;
+            ValidateAssemblyPreflight(AssemblyParserProjectCode);
+        }
+
+        internal void ValidateAssemblyPreflight(string projectCode)
+        {
             if (!WanxiangAssemblyParserClient.IsValidBaseUrl(AssemblyParserBaseUrl))
-                throw new ValidationException("请填写 Wanxiang 解析服务的 HTTP 或 HTTPS 根地址。");
+                throw new ValidationException("请填写 Wanxiang 自查与解析服务的 HTTP 或 HTTPS 根地址。");
             if (!WanxiangAssemblyParserClient.IsValidProviderToken(AssemblyParserProviderToken))
                 throw new ValidationException("请填写有效的 Wanxiang 装配提供方令牌。");
-            if (string.IsNullOrWhiteSpace(AssemblyParserProjectCode) == string.IsNullOrWhiteSpace(AssemblyParserProjectName))
-                throw new ValidationException("请填写一个已有 Wanxiang 项目的编号或名称。");
+            if (string.IsNullOrWhiteSpace(projectCode))
+                throw new ValidationException("装配包自查需要已有 Wanxiang 项目的编号。");
         }
 
         public void ApplyDefaults()

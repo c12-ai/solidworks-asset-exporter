@@ -94,8 +94,12 @@ namespace SolidWorksAssetExporter.Core.Tests
             Run("Wanxiang upload diagnostics include HTTP response without API key", WanxiangUploadDiagnosticsAreSafe);
             Run("Wanxiang upload log is readable and single-line", WanxiangUploadLogIsReadable);
             Run("Wanxiang export atomically publishes Asset then uploads Project", WanxiangExportUsesAtomicPublication);
-            Run("Wanxiang submits parsing after the archive write using the uploaded report bytes", WanxiangNotifiesParserAfterArchiveUpload);
+            Run("Wanxiang passes preflight before submitting the archive's uploaded report digest", WanxiangNotifiesParserAfterArchiveUpload);
             Run("Wanxiang keeps archive and parsing notification outcomes distinct", WanxiangDistinguishesParserNotificationFailure);
+            Run("Wanxiang skips parsing for rejected, review-needed, or failed preflights", WanxiangNonpassingPreflightKeepsArchive);
+            Run("Wanxiang retries a timed-out preflight with the same body and idempotency key", WanxiangPreflightRetriesSameRequest);
+            Run("Wanxiang refuses to forward preflight authorization to another origin", WanxiangPreflightRejectsForeignStatusUrl);
+            Run("Wanxiang direct events remain compatible with project names", WanxiangDirectEventsKeepProjectNames);
             Run("Wanxiang upload skips Project when disabled", WanxiangUploadSkipsDisabledProject);
             Run("Wanxiang preview reads remote registry without local cache by default", WanxiangPreviewUsesRemoteRegistry);
             Run("Wanxiang missing remote registry is treated as an empty library", WanxiangMissingRegistryIsEmpty);
@@ -629,6 +633,7 @@ namespace SolidWorksAssetExporter.Core.Tests
             var root = Root();
             var tooling = Node("tooling", true, true);
             var cylinder = Node("cylinder", false, false); MarkAsset(cylinder, 1);
+            cylinder.Model.FileProperties[PropertyRules.AssetClass] = "station";
             var fixture = Node("fixture", false, false); fixture.Add(Node("fixture-child", false, false));
             tooling.Add(cylinder, fixture);
             var unrelated = Node("unrelated", false, false); unrelated.Add(Node("detail", false, false));
@@ -649,6 +654,8 @@ namespace SolidWorksAssetExporter.Core.Tests
             var subassembly = Node("subassembly", true, true);
             var first = Node("first-asset", false, false); MarkAsset(first, 1);
             var second = Node("second-asset", false, false); MarkAsset(second, 1);
+            first.Model.FileProperties[PropertyRules.AssetClass] = "station";
+            second.Model.FileProperties[PropertyRules.AssetClass] = "station";
             subassembly.Add(first, second); root.Add(subassembly);
 
             var plan = new ExportPlanBuilder().Build(new AssemblyScanner().Scan(root), ProjectMeshFormat.Step);
@@ -883,6 +890,7 @@ namespace SolidWorksAssetExporter.Core.Tests
             root.Model.FileProperties[PropertyRules.IsWorkstation] = "1";
             root.Model.FileProperties[PropertyRules.WorkstationName] = "有效工位";
             var asset = Node("asset", false, true); MarkAsset(asset, 2);
+            asset.Model.FileProperties[PropertyRules.AssetClass] = "station";
             var robot = Node("robot", false, true); MarkRobot(robot, "Hebe", 3);
             var part = Node("part", false, false);
             part.Model.DocumentKind = DocumentKind.Part;
@@ -2164,10 +2172,11 @@ namespace SolidWorksAssetExporter.Core.Tests
                 Equal(1, result.AssetVersionsRegistered);
                 Equal(0, result.AssetVersionsAlreadyRegistered);
                 Equal("/asset/registry", result.RemoteRegistryPath);
+                True(result.AssemblyPreflight == null);
                 True(progress.Any(value => value.Contains("Asset 1/1") && value.Contains("HTTP 201")));
                 True(progress.Any(value => value.Contains("正在打包 Wanxiang assembly_package")));
                 True(progress.Any(value => value.Contains("Wanxiang assembly_package 已收到 HTTP 200")));
-                True(progress.Any(value => value.Contains("全部服务器响应均已收到")));
+                True(progress.Contains("Wanxiang 上传完成：全部服务器响应均已收到并通过校验。"));
             }
             finally
             {
@@ -2203,6 +2212,7 @@ namespace SolidWorksAssetExporter.Core.Tests
                 Equal(1, handler.Requests.Count);
                 Equal("PUT /asset/" + uuid + "/v1", handler.Requests[0]);
                 True(string.IsNullOrEmpty(result.RemoteProjectDirectory));
+                True(result.AssemblyPreflight == null);
                 True(string.IsNullOrEmpty(result.AssemblyParseJobId));
             }
             finally { Directory.Delete(assetRoot, true); }
@@ -2238,24 +2248,32 @@ namespace SolidWorksAssetExporter.Core.Tests
                 });
                 var parserHandler = new DelegateHttpHandler(request =>
                 {
-                    requests.Add(request.Method + " " + request.RequestUri.Host);
-                    Equal("/api/v1/integrations/assembly-packages/events", request.RequestUri.AbsolutePath);
-                    Equal("Bearer provider-token", request.Headers.Authorization.ToString());
-                    Equal("application/json", request.Content.Headers.ContentType.MediaType);
+                    requests.Add(request.Method + " " + request.RequestUri.AbsolutePath);
+                    AssertParserRequestTarget(request);
+                    if (request.RequestUri.AbsolutePath == ParserPreflightsPath)
+                    {
+                        AssertPreflightRequest(request, fixture.Plan.AssemblyUuid, 2, originalHash);
+                        return PreflightAccepted();
+                    }
+                    if (request.RequestUri.AbsolutePath == ParserPreflightStatusPath)
+                    {
+                        Equal(HttpMethod.Get, request.Method);
+                        return PreflightCompleted("pass");
+                    }
+                    Equal(ParserEventsPath, request.RequestUri.AbsolutePath);
+                    Equal(HttpMethod.Post, request.Method);
                     True(!request.Headers.Contains("Idempotency-Key"));
+                    Equal("application/json", request.Content.Headers.ContentType.MediaType);
                     var bytes = request.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult();
                     sentBodies.Add(Encoding.UTF8.GetString(bytes));
-                    XElement body;
-                    using (var reader = JsonReaderWriterFactory.CreateJsonReader(bytes, XmlDictionaryReaderQuotas.Max))
-                        body = XElement.Load(reader);
+                    var body = ParseRequestJson(bytes);
                     Equal(6, body.Elements().Count());
                     Equal("wanxiang.assembly-upload/v2", (string)body.Element("schema_version"));
                     Equal(fixture.Plan.AssemblyUuid, (string)body.Element("assembly_uuid"));
                     Equal("number", (string)body.Element("assembly_version").Attribute("type"));
                     Equal(2, (int)body.Element("assembly_version"));
                     Equal(originalHash, (string)body.Element("export_report_sha256"));
-                    Equal("现有项目", (string)body.Element("project").Elements().Single(e => e.Name == "name"));
-                    Equal(1, body.Element("project").Elements().Count());
+                    Equal(ParserProjectCode, (string)body.Element("project").Elements().Single(e => e.Name == "code"));
                     var eventId = (string)body.Element("event_id");
                     Equal(Guid.ParseExact(eventId, "D").ToString("D"), eventId);
                     if (sentBodies.Count == 1)
@@ -2271,11 +2289,16 @@ namespace SolidWorksAssetExporter.Core.Tests
                     var result = new WanxiangExportUploader().Upload(client, new ExportCompletion { ProjectDirectory = directory },
                         settings, progress.Add, parserHandler);
                     Equal(3, result.FilesExtracted);
+                    True(result.AssemblyPreflight.Passed);
+                    Equal(ParserPreflightId, result.AssemblyPreflight.PreflightId);
+                    Equal("completed", result.AssemblyPreflight.Status);
+                    Equal("pass", result.AssemblyPreflight.Verdict);
                     Equal("asj-example", result.AssemblyParseJobId);
                     True(!string.IsNullOrEmpty(result.AssemblyParseEventId));
                     True(string.IsNullOrEmpty(result.AssemblyParseError));
                 }
-                Equal("PUT localhost,POST parser.example,POST parser.example", string.Join(",", requests));
+                Equal("PUT localhost,POST " + ParserPreflightsPath + ",GET " + ParserPreflightStatusPath +
+                    ",POST " + ParserEventsPath + ",POST " + ParserEventsPath, string.Join(",", requests));
                 Equal(sentBodies[0], sentBodies[1]);
                 True(progress.Any(value => value.Contains("HTTP 202") && value.Contains("asj-example")));
                 True(originalHash != FileHash.Sha256(reportPath));
@@ -2295,9 +2318,14 @@ namespace SolidWorksAssetExporter.Core.Tests
                 BindingWritePackage(directory, fixture);
                 var export = new ExportCompletion { ProjectDirectory = directory };
                 var uploader = new WanxiangExportUploader();
+                var parserRequestCount = 0;
                 var notificationCount = 0;
                 using (var parser = new DelegateHttpHandler(request =>
                 {
+                    parserRequestCount++;
+                    if (request.RequestUri.AbsolutePath == ParserPreflightsPath) return PreflightAccepted();
+                    if (request.RequestUri.AbsolutePath == ParserPreflightStatusPath) return PreflightCompleted("pass");
+                    Equal(ParserEventsPath, request.RequestUri.AbsolutePath);
                     notificationCount++;
                     return new HttpResponseMessage(HttpStatusCode.Conflict)
                     {
@@ -2311,7 +2339,7 @@ namespace SolidWorksAssetExporter.Core.Tests
                     using (var client = new WanxiangDataClient(settings.WanxiangBaseUrl, settings.WanxiangApiKey,
                         new ResponseHttpHandler(HttpStatusCode.Accepted, "{\"files_extracted\":0}")))
                         Throws<ValidationException>(() => uploader.Upload(client, export, settings, null, parser));
-                    Equal(0, notificationCount);
+                    Equal(0, parserRequestCount);
 
                     using (var client = new WanxiangDataClient(settings.WanxiangBaseUrl, settings.WanxiangApiKey,
                         new ResponseHttpHandler(HttpStatusCode.OK, "{\"files_extracted\":3}")))
@@ -2319,14 +2347,224 @@ namespace SolidWorksAssetExporter.Core.Tests
                         var result = uploader.Upload(client, export, settings, null, parser);
                         True(result.RemoteProjectDirectory.EndsWith(fixture.Plan.AssemblyUuid + "/v2", StringComparison.Ordinal));
                         Equal(3, result.FilesExtracted);
+                        True(result.AssemblyPreflight.Passed);
                         True(string.IsNullOrEmpty(result.AssemblyParseJobId));
                         True(result.AssemblyParseError.Contains("409"));
                         True(!result.AssemblyParseError.Contains("provider-token"));
                     }
+                    Equal(3, parserRequestCount);
                     Equal(1, notificationCount);
                 }
             }
             finally { Directory.Delete(root, true); }
+        }
+
+        private static void WanxiangNonpassingPreflightKeepsArchive()
+        {
+            var root = TempDirectory();
+            try
+            {
+                var fixture = new BindingFixture();
+                var settings = ParserUploadSettings(root);
+                var directory = Path.Combine(settings.ProjectExportRoot, fixture.Plan.AssemblyUuid, "v2");
+                Directory.CreateDirectory(directory);
+                BindingWritePackage(directory, fixture);
+                var digest = FileHash.Sha256(Path.Combine(directory, "export-report.json"));
+                var completed = new[] { "reject", "needs_review" };
+                foreach (var outcome in completed.Concat(new[] { "failed" }))
+                {
+                    var paths = new List<string>();
+                    var parser = new DelegateHttpHandler(request =>
+                    {
+                        AssertParserRequestTarget(request);
+                        paths.Add(request.Method + " " + request.RequestUri.AbsolutePath);
+                        if (request.RequestUri.AbsolutePath == ParserPreflightsPath)
+                        {
+                            AssertPreflightRequest(request, fixture.Plan.AssemblyUuid, 2, digest);
+                            return PreflightAccepted();
+                        }
+                        Equal(ParserPreflightStatusPath, request.RequestUri.AbsolutePath);
+                        Equal(HttpMethod.Get, request.Method);
+                        if (outcome == "failed")
+                            return ParserResponse(HttpStatusCode.OK,
+                                "{\"status\":\"failed\",\"error\":{\"code\":\"package_read_failed\",\"message\":\"NAS temporarily unavailable\",\"retryable\":true}}");
+                        return PreflightCompleted(outcome);
+                    });
+                    using (var client = new WanxiangDataClient(settings.WanxiangBaseUrl, settings.WanxiangApiKey,
+                        new ResponseHttpHandler(HttpStatusCode.OK, "{\"files_extracted\":3}")))
+                    {
+                        var result = new WanxiangExportUploader().Upload(client,
+                            new ExportCompletion { ProjectDirectory = directory }, settings, null, parser);
+                        True(result.RemoteProjectDirectory.EndsWith(fixture.Plan.AssemblyUuid + "/v2", StringComparison.Ordinal));
+                        Equal(3, result.FilesExtracted);
+                        True(string.IsNullOrEmpty(result.AssemblyParseEventId));
+                        True(string.IsNullOrEmpty(result.AssemblyParseJobId));
+                        True(string.IsNullOrEmpty(result.AssemblyParseError));
+                        var preflight = result.AssemblyPreflight;
+                        Equal(ParserPreflightId, preflight.PreflightId);
+                        True(!preflight.Passed);
+                        if (outcome == "failed")
+                        {
+                            Equal("failed", preflight.Status);
+                            Equal("package_read_failed", preflight.ErrorCode);
+                            Equal("NAS temporarily unavailable", preflight.ErrorMessage);
+                            Equal((bool?)true, preflight.Retryable);
+                        }
+                        else
+                        {
+                            Equal("completed", preflight.Status);
+                            Equal(outcome, preflight.Verdict);
+                            var finding = preflight.Findings.Single();
+                            Equal("slot_count", (string)finding["code"]);
+                            var actual = (IDictionary<string, object>)finding["actual"];
+                            Equal(1, Convert.ToInt32(actual["count"], CultureInfo.InvariantCulture));
+                            var action = (IDictionary<string, object>)finding["action"];
+                            True(((System.Collections.IEnumerable)action["scope"]).Cast<object>().SequenceEqual(new object[] { "A" }));
+                        }
+                    }
+                    Equal("POST " + ParserPreflightsPath + ",GET " + ParserPreflightStatusPath, string.Join(",", paths));
+                }
+            }
+            finally { Directory.Delete(root, true); }
+        }
+
+        private static void WanxiangPreflightRetriesSameRequest()
+        {
+            const string requestedKey = "da6961f0-476e-4349-bc2d-748ab86ca11a";
+            var digest = new string('a', 64);
+            var keys = new List<string>();
+            var bodies = new List<string>();
+            var polls = 0;
+            using (var parser = new WanxiangAssemblyParserClient("https://parser.example", "provider-token",
+                new DelegateHttpHandler(request =>
+                {
+                    AssertParserRequestTarget(request);
+                    if (request.RequestUri.AbsolutePath == ParserPreflightsPath)
+                    {
+                        AssertPreflightRequest(request, ParserFixtureAssemblyUuid, 4, digest);
+                        keys.Add(request.Headers.GetValues("Idempotency-Key").Single());
+                        bodies.Add(request.Content.ReadAsStringAsync().GetAwaiter().GetResult());
+                        if (keys.Count == 1) throw new TaskCanceledException("Mock timed out before receiving a response.");
+                        return ParserResponse(HttpStatusCode.Accepted, "{\"preflight_id\":\"" + ParserPreflightId +
+                            "\",\"status_url\":\"" + ParserPreflightStatusPath.TrimStart('/') + "\"}");
+                    }
+                    Equal(ParserPreflightStatusPath, request.RequestUri.AbsolutePath);
+                    Equal(HttpMethod.Get, request.Method);
+                    polls++;
+                    if (polls == 1) return ParserResponse(HttpStatusCode.OK, "{\"status\":\"queued\"}");
+                    if (polls == 2) return ParserResponse(HttpStatusCode.OK, "{\"status\":\"running\"}");
+                    return ParserResponse(HttpStatusCode.OK, "{\"status\":\"completed\",\"report\":{\"verdict\":\"pass\"}}");
+                })))
+            {
+                var result = parser.Preflight(ParserFixtureAssemblyUuid, 4, digest, ParserProjectCode, null, requestedKey,
+                    TimeSpan.Zero, TimeSpan.FromSeconds(5));
+                True(result.Passed);
+                Equal(requestedKey, result.IdempotencyKey);
+                Equal((int?)200, result.HttpStatusCode);
+            }
+            Equal(3, polls);
+            True(keys.SequenceEqual(new[] { requestedKey, requestedKey }));
+            Equal(bodies[0], bodies[1]);
+        }
+
+        private static void WanxiangPreflightRejectsForeignStatusUrl()
+        {
+            var calls = 0;
+            using (var parser = new WanxiangAssemblyParserClient("https://parser.example", "provider-token",
+                new DelegateHttpHandler(request =>
+                {
+                    calls++;
+                    AssertParserRequestTarget(request);
+                    Equal(HttpMethod.Post, request.Method);
+                    return ParserResponse(HttpStatusCode.Accepted, "{\"preflight_id\":\"test-preflight\"," +
+                        "\"status_url\":\"https://different.example/preflight\"}");
+                })))
+            {
+                var result = parser.Preflight(ParserFixtureAssemblyUuid, 4,
+                    new string('a', 64), ParserProjectCode);
+                Equal("failed", result.Status);
+                Equal("preflight_invalid_receipt", result.ErrorCode);
+                True(!result.Passed);
+            }
+            Equal(1, calls);
+        }
+
+        private static void WanxiangDirectEventsKeepProjectNames()
+        {
+            const string projectName = "现有项目";
+            var calls = 0;
+            using (var parser = new WanxiangAssemblyParserClient("https://parser.example", "provider-token",
+                new DelegateHttpHandler(request =>
+                {
+                    calls++;
+                    AssertParserRequestTarget(request);
+                    Equal(HttpMethod.Post, request.Method);
+                    Equal(ParserEventsPath, request.RequestUri.AbsolutePath);
+                    True(!request.Headers.Contains("Idempotency-Key"));
+                    var body = ParseRequestJson(request.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult());
+                    Equal("wanxiang.assembly-upload/v2", (string)body.Element("schema_version"));
+                    Equal(projectName, (string)body.Element("project").Elements().Single(e => e.Name == "name"));
+                    return ParserResponse(HttpStatusCode.Accepted,
+                        "{\"event_id\":\"" + (string)body.Element("event_id") + "\",\"job_id\":\"asj-example\",\"accepted\":true}");
+                })))
+            {
+                var receipt = parser.Notify(ParserFixtureAssemblyUuid, 4, new string('a', 64), null, projectName);
+                True(receipt.Accepted);
+                Equal("asj-example", receipt.JobId);
+            }
+            Equal(1, calls);
+        }
+
+        private const string ParserEventsPath = "/api/v1/integrations/assembly-packages/events";
+        private const string ParserPreflightsPath = "/api/v1/integrations/assembly-packages/preflights";
+        private const string ParserPreflightId = "apf-example";
+        private const string ParserPreflightStatusPath = ParserPreflightsPath + "/" + ParserPreflightId;
+        private const string ParserProjectCode = "Existing-Project";
+        private const string ParserFixtureAssemblyUuid = "9c64ac3b-2dba-4b22-8892-42fbc0edbcf1";
+
+        private static void AssertParserRequestTarget(HttpRequestMessage request)
+        {
+            Equal("https", request.RequestUri.Scheme);
+            Equal("parser.example", request.RequestUri.Host);
+            Equal("Bearer provider-token", request.Headers.Authorization.ToString());
+        }
+
+        private static void AssertPreflightRequest(HttpRequestMessage request, string uuid, int version, string digest)
+        {
+            Equal(HttpMethod.Post, request.Method);
+            Equal("application/json", request.Content.Headers.ContentType.MediaType);
+            True(Guid.ParseExact(request.Headers.GetValues("Idempotency-Key").Single(), "D") != Guid.Empty);
+            var body = ParseRequestJson(request.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult());
+            Equal(5, body.Elements().Count());
+            Equal("wanxiang.assembly-preflight/v1", (string)body.Element("schema_version"));
+            Equal(uuid, (string)body.Element("assembly_uuid"));
+            Equal("number", (string)body.Element("assembly_version").Attribute("type"));
+            Equal(version, (int)body.Element("assembly_version"));
+            Equal(digest, (string)body.Element("export_report_sha256"));
+            Equal(ParserProjectCode, (string)body.Element("project").Elements().Single(e => e.Name == "code"));
+        }
+
+        private static XElement ParseRequestJson(byte[] bytes)
+        {
+            using (var reader = JsonReaderWriterFactory.CreateJsonReader(bytes, XmlDictionaryReaderQuotas.Max))
+                return XElement.Load(reader);
+        }
+
+        private static HttpResponseMessage PreflightAccepted()
+        {
+            return ParserResponse(HttpStatusCode.Accepted,
+                "{\"preflight_id\":\"" + ParserPreflightId + "\",\"status_url\":\"" + ParserPreflightStatusPath + "\"}");
+        }
+
+        private static HttpResponseMessage PreflightCompleted(string verdict)
+        {
+            return ParserResponse(HttpStatusCode.OK, "{\"status\":\"completed\",\"report\":{\"verdict\":\"" + verdict +
+                "\",\"findings\":[{\"code\":\"slot_count\",\"actual\":{\"count\":1},\"action\":{\"scope\":[\"A\"]}}]}}");
+        }
+
+        private static HttpResponseMessage ParserResponse(HttpStatusCode status, string json)
+        {
+            return new HttpResponseMessage(status) { Content = new StringContent(json, Encoding.UTF8, "application/json") };
         }
 
         private static ExporterSettings ParserUploadSettings(string root)
@@ -2336,7 +2574,7 @@ namespace SolidWorksAssetExporter.Core.Tests
             settings.NotifyAssemblyParser = true;
             settings.AssemblyParserBaseUrl = "https://parser.example";
             settings.AssemblyParserProviderToken = "provider-token";
-            settings.AssemblyParserProjectName = "现有项目";
+            settings.AssemblyParserProjectCode = ParserProjectCode;
             return settings;
         }
 

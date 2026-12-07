@@ -586,6 +586,8 @@ namespace SolidWorksAssetExporter.Core
         public static void ValidateConnection(ExportNode parent, ExportNode child)
         {
             var p = parent.Properties; var c = child.Properties;
+            if (Read(c, PropertyRules.AssetClass) == "structure")
+                throw new ValidationException(child.Name + " 属于 Lab 层，structure 只能承载其他资产，不接收上级承载关系。");
             var issues = PropertyRules.ValidateAssetConnectionProperties(p).Select(s => parent.Name + ": " + s)
                 .Concat(PropertyRules.ValidateAssetConnectionProperties(c).Select(s => child.Name + ": " + s)).ToList();
             var accepts = PropertyRules.MechanicalInterfaceNames(Read(p, PropertyRules.AcceptsInterfaces));

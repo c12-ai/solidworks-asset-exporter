@@ -53,7 +53,7 @@ Agent 通过 `asset_update_interfaces` 维护资产文件级接口。启用 `syn
 
 关系可按 `parent_node_id` 和 `placement.slot_key` 分组。共享槽位的多个候选具有相同的 `slot_key`，未共享槽位的关系各有独立的 `slot_key`。同组的 `placement.child_asset_uuid` 和 `placement.pose` 组成候选列表，`placement.pose` 已包含共享槽位基准和子级偏移。`parent_asset_uuid` 标识槽位所在的父资产。万象处理 1.3 时为分组赋予 `"001"` 等槽号。
 
-`relations[].pose` 为 `inverse(T_world_parent) * T_world_child`。使用 SW 顶层装配上下文的 Transform2，该 API 已包含嵌套祖先变换。原 XML 的 CAD `parent_id` 和 `pose` 继续记录 CAD 树和位姿。[IComponent2.Transform2](https://help.solidworks.com/2019/english/api/sldworksapi/SOLIDWORKS.Interop.sldworks~SOLIDWORKS.Interop.sldworks.IComponent2~Transform2.html)
+`relations[].pose` 为 `inverse(T_world_parent) * T_world_child`。使用 SW 顶层装配上下文的 Transform2，该 API 已包含嵌套祖先变换。XML 的 `parent_id` 和 `pose` 通常沿用 CAD 层级与相对位姿。所有 `class=structure` 资产在 XML 中直接归 Lab 层，以 Lab 为基准记录世界位姿，并保留完整实例名和原节点 ID。结构可作为承载父级，结构本身没有显式承载父级。原生 CAD 层级由 SOLIDWORKS 模型维护。 [IComponent2.Transform2](https://help.solidworks.com/2019/english/api/sldworksapi/SOLIDWORKS.Interop.sldworks~SOLIDWORKS.Interop.sldworks.IComponent2~Transform2.html)
 
 ### 槽位的硬件定义
 
@@ -69,7 +69,7 @@ Agent 通过 `asset_update_interfaces` 维护资产文件级接口。启用 `syn
 
 从 1.2 起，每个共享槽位在文件顶层的 `slots` 记录一次，包含 `slot_id`、`parent_node_id` 和父级坐标系中的基准位姿。关联的每条关系记录相同的 `slot_id` 和独立的 `slot_offset`。从 1.3 起，`placement.pose` 写入 `槽位位姿 × 子级偏移`。同一槽位的多个子组件是备选项。独立槽位的 `placement.pose` 等于 `relations[].pose`。解除参考子组件的绑定后，只要还有子组件引用，槽位 ID 和位姿就继续保留。
 
-关系按父 ID、子 ID 排序，禁止自绑定、环和重复父子对。插件可读取历史多父关系，发布前须修正到每个子实例至多一个父级。每条边独立计算相对父组件的位姿。接口名称按属性协议精确匹配，接受列表用英文分号分隔。机器人端快换盘只接受工具端快换盘，快换架接受工具端快换盘或可直接承载的 Tool，工具端快换盘接收 Tool。机器人端快换盘不作为本功能的被承载子对象。编辑器、预览和导出共用接口校验。
+关系按父 ID、子 ID 排序，禁止自绑定、环和重复父子对。插件可读取历史多父关系，发布前须修正到每个子实例至多一个父级。每条边独立计算相对父组件的位姿。接口名称按属性协议精确匹配，接受列表用英文分号分隔。项目约定的 `any` 只和同名 `any` 配对。机器人端快换盘只接受工具端快换盘，快换架接受工具端快换盘或可直接承载的 Tool，工具端快换盘接收 Tool。机器人端快换盘不作为本功能的被承载子对象。编辑器、预览和导出共用接口校验。
 
 快换架直接承载移液器时，支架的 `accepts_interfaces` 须包含移液器的 `connection_interface`，并使用 `is_quick_changer_rack=1` 和 `class=station`。同一个装配需要同时表达工具侧持有与支架停放时，按业务需求分别使用两个同源实例。若支架承载的是工具侧快换盘，可使用“支架→工具侧快换盘→移液器”链。
 

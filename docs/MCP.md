@@ -51,6 +51,7 @@ tool_timeout_sec = 1800
 | `interface_catalog_add` | 向在线接口候选库追加已确认的接口名称。 |
 | `asset_export_preview` | 预检导出范围、数据校验结果和版本。 |
 | `asset_export` | 本地导出。传入 `upload: true` 时发布到万象。 |
+| `asset_upload_preflight` | 对 Data Service 中已上传的一个装配包版本单独运行 239 预检。 |
 
 ## 新项目
 
@@ -85,6 +86,22 @@ tool_timeout_sec = 1800
 复用物理槽位时，在 `binding_list` 找到同一父组件下已有关系的 `id`，作为 `reuse_slot_from_binding_id` 传给 `binding_add`，或同时传给 `binding_plan` 和 `binding_apply`。先在 CAD 中把新子组件定位到同一槽位的正确安装位姿。复用不会增加 `slots_num`。`binding_list` 对共享槽位返回 `slot_id`、`slot_pose` 和 `slot_offset`。首次作为参考的子组件偏移为零平移和单位旋转，新增子组件的偏移按 CAD 位姿计算。MCP 位姿的平移单位为米，四元数顺序为 `xyzw`。
 
 导出工具使用插件保存的 Asset 库目录、装配包目录和 Wanxiang 凭据。初次使用时在导出窗口保存这些设置。默认根据已保存设置决定是否导出装配包，也可用 `export_project` 覆盖。装配包版本根据配置的本地装配包目录和内容指纹维护，普通资产版本以 Wanxiang 注册表为准。
+
+## Wanxiang 发布与 239 预检
+
+`asset_export_preview` 检查本地 CAD 和导出条件。启用自动提交解析后，`asset_export` 在 Data Service 确认资产版本和装配包上传成功后，对该版本发起 239 预检。收到 `pass` 后才提交 `/events`。`reject`、`needs_review` 或预检失败时，已上传文件保留。上传结果、预检回执与解析通知回执分别报告。 [发布与通知说明](../README.md#装配包上传后自动提交解析)
+
+`asset_upload_preflight` 独立检查已上传版本。必须传入 `assembly_uuid` 和正整数 `assembly_version`。省略 `project_code` 时使用插件保存的项目编号。可选的 `idempotency_key` 用于重试同一次预检，重试时保持项目编号和装配身份一致。工具读取 Data Service 中该版本的 `export-report.json` 原始字节并计算 SHA-256，使用插件保存的 239 解析服务地址和装配提供方令牌提交预检。
+
+```json
+{
+  "assembly_uuid": "00000000-0000-4000-8000-000000000001",
+  "assembly_version": 1,
+  "project_code": "EXAMPLE"
+}
+```
+
+上述调用创建或复用预检记录。239 的预检入口使用 `wanxiang.assembly-preflight/v1`，预检 HTTP `202` 回执提供 `preflight_id` 和 `status_url`，最终结论为 `pass`、`reject` 或 `needs_review`。查看 `findings` 中的实际值和建议操作。失败时按返回的错误代码及 `retryable` 判断是否重试。只有明确开启的发布后解析流程才会根据预检结果提交事件。
 
 ## 属性模板
 

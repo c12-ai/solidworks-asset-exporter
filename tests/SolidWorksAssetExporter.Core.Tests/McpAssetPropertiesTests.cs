@@ -310,7 +310,7 @@ namespace SolidWorksAssetExporter.Core.Tests
             const string modelFingerprint = "unchanged-model";
             var drawings = new[] { "drawing" };
             var source = new Dictionary<string, string> { { PropertyRules.PartName, "试管" } };
-            var unspecified = ExportCoordinator.PublishedAssetProperties(source, uuid, null, new string[0]);
+            var unspecified = ExportCoordinator.PublishedAssetProperties(source, null);
             var legacyMaterial = Canonical.Join("asset-placement-uuid-v1", modelFingerprint,
                 string.Join("\n", drawings), FileHash.Sha256Text(source[PropertyRules.PartName]), uuid, string.Empty);
             True(!unspecified.ContainsKey(PropertyRules.CanContain));
@@ -319,14 +319,14 @@ namespace SolidWorksAssetExporter.Core.Tests
             var defaultFingerprint = ExportCoordinator.AssetContentFingerprint(modelFingerprint, drawings, unspecified, defaultCapability);
 
             source[PropertyRules.CanContain] = "no";
-            var disabled = ExportCoordinator.PublishedAssetProperties(source, uuid, null, new string[0]);
+            var disabled = ExportCoordinator.PublishedAssetProperties(source, null);
             Equal("0", disabled[PropertyRules.CanContain]);
             Equal(defaultFingerprint, ExportCoordinator.AssetContentFingerprint(modelFingerprint, drawings,
                 disabled, PropertyRules.ReadCanContain(disabled)));
             Equal(0, ExportCoordinator.RegisteredPropertyDifferences(unspecified, disabled).Count);
 
             source[PropertyRules.CanContain] = " YES ";
-            var enabled = ExportCoordinator.PublishedAssetProperties(source, uuid, null, new string[0]);
+            var enabled = ExportCoordinator.PublishedAssetProperties(source, null);
             var enabledFingerprint = ExportCoordinator.AssetContentFingerprint(modelFingerprint, drawings,
                 enabled, PropertyRules.ReadCanContain(enabled));
             True(defaultFingerprint != enabledFingerprint);
@@ -392,7 +392,7 @@ namespace SolidWorksAssetExporter.Core.Tests
 
             source[PropertyRules.CanContain] = "maybe";
             True(PropertyRules.ValidateAssetConnectionProperties(source).Single().Contains(PropertyRules.CanContain));
-            Throws<ValidationException>(() => ExportCoordinator.PublishedAssetProperties(source, uuid, null, new string[0]));
+            Throws<ValidationException>(() => ExportCoordinator.PublishedAssetProperties(source, null));
         }
 
         private static void McpProtectBoundClassification()

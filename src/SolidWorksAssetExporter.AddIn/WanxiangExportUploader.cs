@@ -18,6 +18,8 @@ namespace SolidWorksAssetExporter.AddIn
         public string RemoteProjectDirectory { get; set; }
         public string RemoteRegistryPath { get; set; }
         public string UploadLogPath { get; set; }
+        public WanxiangAssemblyPreflightResult AssemblyPreflight { get; set; }
+        public string AssemblyPreflightError { get; set; }
         public string AssemblyParseEventId { get; set; }
         public string AssemblyParseJobId { get; set; }
         public string AssemblyParseError { get; set; }
@@ -165,9 +167,13 @@ namespace SolidWorksAssetExporter.AddIn
                     Report(progress, log, "Wanxiang 注册表本地副本已更新。");
                 }
                 completion.RemoteRegistryPath = remoteRegistry;
-                Report(progress, log, string.IsNullOrEmpty(completion.AssemblyParseError)
-                    ? "Wanxiang 上传完成：全部服务器响应均已收到并通过校验。"
-                    : "Wanxiang 上传完成，解析通知提交失败。");
+                if (!string.IsNullOrEmpty(completion.AssemblyPreflightError) ||
+                    completion.AssemblyPreflight != null && !completion.AssemblyPreflight.Passed)
+                    Report(progress, log, "Wanxiang 文件上传完成，装配包自查未通过，解析通知待提交。");
+                else
+                    Report(progress, log, string.IsNullOrEmpty(completion.AssemblyParseError)
+                        ? "Wanxiang 上传完成：全部服务器响应均已收到并通过校验。"
+                        : "Wanxiang 上传完成，解析通知提交失败。");
                 return completion;
             }
             finally
@@ -179,15 +185,27 @@ namespace SolidWorksAssetExporter.AddIn
         private static void NotifyAssemblyParser(ExporterSettings settings, WanxiangDirectoryUploadResult projectResult,
             WanxiangUploadCompletion completion, Action<string> progress, WanxiangUploadLog log, HttpMessageHandler handler)
         {
-            Report(progress, log, "装配包上传完成，正在提交万象解析任务...");
+            Report(progress, log, "装配包及引用的 Asset 已上传，正在请求万象自查...");
             try
             {
                 using (var parser = new WanxiangAssemblyParserClient(settings.AssemblyParserBaseUrl,
                     settings.AssemblyParserProviderToken, handler))
                 {
                     var report = projectResult.ExportReport;
+                    var preflight = parser.Preflight(report.AssemblyUuid, report.AssemblyVersion,
+                        projectResult.ExportReportSha256, settings.AssemblyParserProjectCode,
+                        message => Report(progress, log, message));
+                    completion.AssemblyPreflight = preflight;
+                    Report(progress, log, "万象装配包自查 " + (preflight.Verdict ?? preflight.Status) +
+                        "，自查 ID " + (preflight.PreflightId ?? "<待确认>") +
+                        "，幂等键 " + preflight.IdempotencyKey + "。");
+                    if (preflight.ErrorCode != null)
+                        Report(progress, log, "自查错误 " + preflight.ErrorCode + "，" + preflight.ErrorMessage);
+                    if (!preflight.Passed) return;
+
+                    Report(progress, log, "万象装配包自查通过，正在提交解析任务...");
                     var receipt = parser.Notify(report.AssemblyUuid, report.AssemblyVersion, projectResult.ExportReportSha256,
-                        settings.AssemblyParserProjectCode, settings.AssemblyParserProjectName);
+                        settings.AssemblyParserProjectCode, null);
                     completion.AssemblyParseEventId = receipt.EventId;
                     completion.AssemblyParseJobId = receipt.JobId;
                     Report(progress, log, "万象已接收解析任务（HTTP 202）。任务 ID " + receipt.JobId + "，事件 ID " + receipt.EventId + "。");
@@ -195,8 +213,53 @@ namespace SolidWorksAssetExporter.AddIn
             }
             catch (ValidationException ex)
             {
-                completion.AssemblyParseError = ex.Message;
-                if (log != null) log.Write("ASSEMBLY PARSER NOTIFICATION FAILED " + WanxiangUploadLog.SummarizeResponse(ex.Message));
+                if (completion.AssemblyPreflight == null)
+                {
+                    completion.AssemblyPreflightError = ex.Message;
+                    if (log != null) log.Write("ASSEMBLY PREFLIGHT FAILED " + WanxiangUploadLog.SummarizeResponse(ex.Message));
+                }
+                else
+                {
+                    completion.AssemblyParseError = ex.Message;
+                    if (log != null) log.Write("ASSEMBLY PARSER NOTIFICATION FAILED " + WanxiangUploadLog.SummarizeResponse(ex.Message));
+                }
+            }
+        }
+
+        internal static object PreflightUploadedAssembly(ExporterSettings settings, string assemblyUuid,
+            int assemblyVersion, string projectCode, string idempotencyKey)
+        {
+            Guid uuid;
+            if (!Guid.TryParseExact(assemblyUuid, "D", out uuid) || assemblyVersion < 1)
+                throw new ValidationException("装配包自查需要装配包 UUID 和正整数版本。");
+            settings.ValidateWanxiang();
+            settings.ValidateAssemblyPreflight(projectCode);
+            var canonicalUuid = uuid.ToString("D");
+            var remoteProject = WanxiangRemotePath.Combine(WanxiangRemoteLayout.AssemblyPackage,
+                canonicalUuid, "v" + assemblyVersion.ToString(CultureInfo.InvariantCulture));
+            var remoteReport = WanxiangRemotePath.Combine(remoteProject, "export-report.json");
+
+            byte[] bytes;
+            using (var data = new WanxiangDataClient(settings.WanxiangBaseUrl, settings.WanxiangApiKey))
+                bytes = data.DownloadFileBytes(remoteReport);
+            string sha256;
+            using (var stream = new MemoryStream(bytes, false))
+            {
+                var report = JsonFile.Read<ExportReport>(stream);
+                if (report == null || !string.Equals(report.AssemblyUuid, canonicalUuid, StringComparison.OrdinalIgnoreCase) ||
+                    report.AssemblyVersion != assemblyVersion)
+                    throw new ValidationException("NAS 导出报告中的装配包 UUID 或版本与请求不符。");
+                stream.Position = 0;
+                sha256 = FileHash.Sha256(stream);
+            }
+            using (var parser = new WanxiangAssemblyParserClient(settings.AssemblyParserBaseUrl, settings.AssemblyParserProviderToken))
+            {
+                var preflight = parser.Preflight(canonicalUuid, assemblyVersion, sha256, projectCode, idempotencyKey: idempotencyKey);
+                return new
+                {
+                    assembly_uuid = canonicalUuid, assembly_version = assemblyVersion, project_code = projectCode,
+                    remote_project_directory = remoteProject, export_report_sha256 = sha256, preflight = preflight
+                };
             }
         }
 

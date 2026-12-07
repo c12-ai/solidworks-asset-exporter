@@ -74,7 +74,7 @@ Agent 生成新数据时必须使用 `1` 或 `0`。
 | `movable` | 能够被机器人移动、抓取或转移的对象。 | 工具、夹指、快换盘、试管、可搬运载具 |
 | `robot` | 提供运动执行能力的机器人。 | Hebe、Talos |
 | `station` | 整体固定、机器人不会搬运，但机器人会与其发生放置、取出、定位、加工或换装交互的对象。 | 离心机、分析仪、固定工位、支架适配器、快换支架 |
-| `structure` | 机器人不能移动且不需要与之交互的结构。 | 框架、护栏、纯支撑结构 |
+| `structure` | 归入 Lab 业务层的固定结构，可以作为显式承载父级。 | 框架、护栏、承托桌 |
 
 `class` 是单值主分类；`is_tool`、`is_fixture`、`is_quick_changer` 等是可组合角色。禁止使用旧值 `moveable`。
 
@@ -167,6 +167,10 @@ is_quick_changer_rack = 1
 ```
 
 对于 SOLIDWORKS 中的显式承载关系，父级的接受接口和子级的连接接口都不能为空，匹配时区分大小写。
+
+`connection_interface` 和 `accepts_interfaces` 的机械接口名称来自 SOLIDWORKS 文件级自定义属性，并按同名字段发布到 manifest 的 `properties`。接受列表用英文分号分隔。资产 UUID 只承担身份引用。所有 `class=structure` 的资产归 Lab 业务层。结构可作为承载父级，结构本身没有显式承载父级。工位分组与承载关系单独记录。
+
+项目确认通用桌面承托时，结构桌可同时填 `connection_interface=any`、`accepts_interfaces=any`。由它承托的支架适配器使用 `connection_interface=any`。`any` 只与同名 `any` 匹配。
 
 两个字段的含义不得互换：
 

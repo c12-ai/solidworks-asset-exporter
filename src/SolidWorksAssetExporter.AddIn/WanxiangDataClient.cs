@@ -252,7 +252,7 @@ namespace SolidWorksAssetExporter.AddIn
             {
                 if (!response.IsSuccessStatusCode) EnsureSuccess(response, ReadBody(response));
                 if (response.StatusCode != HttpStatusCode.OK || response.Content == null)
-                    throw new InvalidDataException("Wanxiang 未返回完整的接口候选文件。");
+                    throw new InvalidDataException("Wanxiang 未返回完整文件：" + remotePath);
                 return response.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult();
             }
         }

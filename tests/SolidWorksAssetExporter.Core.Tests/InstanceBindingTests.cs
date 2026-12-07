@@ -30,7 +30,7 @@ namespace SolidWorksAssetExporter.Core.Tests
             Run("Wanxiang placement edges identify asset UUIDs and expose final poses by stable slot", BindingWanxiangPlacements);
             Run("Clamp bindings preserve identity and enforce engagement per physical slot", BindingClampSlots);
             Run("Clamp metadata round trips through current storage and package formats", BindingClampRoundTrip);
-            Run("Publication uses UUID interfaces and stable names without changing source properties", BindingPublishedAssetProperties);
+            Run("Publication retains file-level interface names and stable asset names", BindingPublishedAssetProperties);
             Run("Clamp definition fields publish file-level asset metadata without annotating ordinary bindings", BindingPublishedClampDefinition);
             Run("Asset slot and engagement options enforce their shared pair contract", AssetSlotDefinitionOptions);
             Run("Publication recognizes only the canonical contents property", BindingPublishedContentsField);
@@ -50,6 +50,7 @@ namespace SolidWorksAssetExporter.Core.Tests
             Run("Binding AT-23 cross-group rotation computes parent-relative pose", BindingRotatedPose);
             Run("Binding AT-24 relative quaternion and common outer transform", BindingOuterTransform);
             Run("Binding AT-25 CAD hierarchy and poses remain unchanged", BindingPreservesXml);
+            Run("Nested structures belong to the Lab while preserving pose and outgoing bindings", BindingLabStructureKeepsSupportRelation);
             Run("Binding AT-22 same-package node IDs and identity are validated", BindingPackageIdentity);
             Run("Binding AT-27 corrupt or missing relation files cannot be reused", BindingReportValidation);
             Run("Binding AT-28 binding changes and movement change fingerprints", BindingFingerprints);
@@ -349,8 +350,6 @@ namespace SolidWorksAssetExporter.Core.Tests
         {
             var owner = "11111111-1111-4111-8111-111111111111";
             var parent = "22222222-2222-4222-8222-222222222222";
-            var child = "33333333-3333-4333-8333-333333333333";
-            var declared = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
             var requests = new Dictionary<string, string> { { owner, "Tool" }, { parent, "tool" } };
             var known = new[] { new AssetRegistration { Uuid = owner, Name = "Tool", Version = 2 } };
             var names = AssetRegistryStore.AllocateNames(requests, known);
@@ -362,16 +361,43 @@ namespace SolidWorksAssetExporter.Core.Tests
             Equal(names[parent], ExportCoordinator.ResolveAssetExportNames(new[] { unboundNode }, known)[parent]);
             var previouslySuffixed = new[] { new AssetRegistration { Uuid = parent, Name = names[parent], Version = 1 } };
             Equal(names[parent], AssetRegistryStore.AllocateNames(requests, previouslySuffixed)[parent]);
-            var source = new Dictionary<string, string>
-            {
-                { PropertyRules.PartName, "tool" }, { PropertyRules.ConnectionInterface, "机械接口" },
-                { PropertyRules.AcceptsInterfaces, "机械接口;" + declared.ToUpperInvariant() }
-            };
-            var published = ExportCoordinator.PublishedAssetProperties(source, parent, names[parent], new[] { child, child });
+            var source = unbound.Model.FileProperties;
+            source[PropertyRules.ConnectionInterface] = "机械接口";
+            source[PropertyRules.AcceptsInterfaces] = "空槽接口;any;AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA";
+            source[PropertyRules.SlotsNum] = "3";
+            unbound.Model.ConfigurationProperties[PropertyRules.ConnectionInterface] = "配置级接口";
+            unbound.Model.ConfigurationProperties[PropertyRules.AcceptsInterfaces] = "配置级槽位";
+            var published = ExportCoordinator.PublishedAssetProperties(PropertyRules.Merge(unbound.Model), names[parent]);
             Equal(names[parent], published[PropertyRules.PartName]);
-            Equal(parent, published[PropertyRules.ConnectionInterface]);
-            Equal(child + ";" + declared, published[PropertyRules.AcceptsInterfaces]);
+            Equal("机械接口", published[PropertyRules.ConnectionInterface]);
+            Equal(source[PropertyRules.AcceptsInterfaces], published[PropertyRules.AcceptsInterfaces]);
+            Equal("3", published[PropertyRules.SlotsNum]);
             Equal("机械接口", source[PropertyRules.ConnectionInterface]);
+            Equal("tool", source[PropertyRules.PartName]);
+
+            source.Remove(PropertyRules.AcceptsInterfaces);
+            source.Remove(PropertyRules.ConnectionInterface);
+            var undefined = ExportCoordinator.PublishedAssetProperties(PropertyRules.Merge(unbound.Model), names[parent]);
+            True(!undefined.ContainsKey(PropertyRules.ConnectionInterface));
+            True(!undefined.ContainsKey(PropertyRules.AcceptsInterfaces));
+            source[PropertyRules.AcceptsInterfaces] = string.Empty;
+            var empty = ExportCoordinator.PublishedAssetProperties(PropertyRules.Merge(unbound.Model), names[parent]);
+            True(!empty.ContainsKey(PropertyRules.ConnectionInterface));
+            Equal(string.Empty, empty[PropertyRules.AcceptsInterfaces]);
+
+            var oldProperties = new Dictionary<string, string>(published);
+            oldProperties[PropertyRules.ConnectionInterface] = parent;
+            oldProperties[PropertyRules.AcceptsInterfaces] = "33333333-3333-4333-8333-333333333333";
+            var oldMaterial = Canonical.Join("asset-placement-uuid-v2", "same model", string.Empty,
+                FileHash.Sha256Text(names[parent]), oldProperties[PropertyRules.ConnectionInterface],
+                oldProperties[PropertyRules.AcceptsInterfaces], "0");
+            var registration = new AssetRegistration { Uuid = parent, Version = 1, ContentFingerprint = FileHash.Sha256Text(oldMaterial) };
+            var fingerprint = ExportCoordinator.AssetContentFingerprint("same model", new string[0], published, false);
+            True(fingerprint != registration.ContentFingerprint);
+            True(fingerprint != ExportCoordinator.AssetContentFingerprint("same model", new string[0], undefined, false));
+            Equal(AssetVersionDecisionKind.UpgradeRequired, AssetVersionPolicy.Evaluate(parent, 1, fingerprint, new[] { registration }).Kind);
+            True(ExportCoordinator.RegisteredPropertyDifferences(oldProperties, published)
+                .Select(value => value.Split('（')[0]).SequenceEqual(new[] { PropertyRules.AcceptsInterfaces, PropertyRules.ConnectionInterface }));
         }
 
         private static void AssetSlotDefinitionOptions()
@@ -418,17 +444,17 @@ namespace SolidWorksAssetExporter.Core.Tests
             model.ConfigurationProperties["slots_num"] = "2";
             model.ConfigurationProperties["slot_type"] = "clamp";
             model.ConfigurationProperties["engagement"] = "loose";
-            var plain = ExportCoordinator.PublishedAssetProperties(PropertyRules.Merge(model), parent.GeometryUuid, "夹持块", new string[0]);
+            var plain = ExportCoordinator.PublishedAssetProperties(PropertyRules.Merge(model), "夹持块");
             True(!plain.ContainsKey("slot_type") && !plain.ContainsKey("engagement"));
             var plainFingerprint = ExportCoordinator.AssetContentFingerprint("same model", new string[0], plain, false);
 
             model.FileProperties["slot_type"] = " ";
             model.FileProperties["engagement"] = " ";
             Equal(0, PropertyRules.ValidateAssetConnectionProperties(parent.Properties).Count);
-            var blank = ExportCoordinator.PublishedAssetProperties(PropertyRules.Merge(model), parent.GeometryUuid, "夹持块", new string[0]);
+            var blank = ExportCoordinator.PublishedAssetProperties(PropertyRules.Merge(model), "夹持块");
             Equal(plainFingerprint, ExportCoordinator.AssetContentFingerprint("same model", new string[0], blank, false));
             model.FileProperties["slots_num"] = "1";
-            var noType = ExportCoordinator.PublishedAssetProperties(PropertyRules.Merge(model), parent.GeometryUuid, "夹持块", new string[0]);
+            var noType = ExportCoordinator.PublishedAssetProperties(PropertyRules.Merge(model), "夹持块");
             True(!noType.ContainsKey("slot_type"));
             model.FileProperties["slot_type"] = " clamp ";
             Equal(0, PropertyRules.ValidateAssetConnectionProperties(parent.Properties).Count);
@@ -436,7 +462,7 @@ namespace SolidWorksAssetExporter.Core.Tests
             Equal(1, PropertyRules.ValidateAssetConnectionProperties(parent.Properties).Count);
             model.FileProperties["engagement"] = " tight ";
             Equal(0, PropertyRules.ValidateAssetConnectionProperties(parent.Properties).Count);
-            var tight = ExportCoordinator.PublishedAssetProperties(PropertyRules.Merge(model), parent.GeometryUuid, "夹持块", new string[0]);
+            var tight = ExportCoordinator.PublishedAssetProperties(PropertyRules.Merge(model), "夹持块");
             Equal("clamp", tight["slot_type"]);
             Equal("tight", tight["engagement"]);
             Equal(" tight ", model.FileProperties["engagement"]);
@@ -444,12 +470,12 @@ namespace SolidWorksAssetExporter.Core.Tests
             True(plainFingerprint != tightFingerprint);
 
             model.FileProperties["engagement"] = "loose";
-            var loose = ExportCoordinator.PublishedAssetProperties(PropertyRules.Merge(model), parent.GeometryUuid, "夹持块", new string[0]);
+            var loose = ExportCoordinator.PublishedAssetProperties(PropertyRules.Merge(model), "夹持块");
             True(tightFingerprint != ExportCoordinator.AssetContentFingerprint("same model", new string[0], loose, false));
             True(ExportCoordinator.RegisteredPropertyDifferences(tight, loose).Single().StartsWith("engagement"));
             model.FileProperties["slots_num"] = "0";
             model.FileProperties["engagement"] = "tight";
-            var zero = ExportCoordinator.PublishedAssetProperties(PropertyRules.Merge(model), parent.GeometryUuid, "夹持块", new string[0]);
+            var zero = ExportCoordinator.PublishedAssetProperties(PropertyRules.Merge(model), "夹持块");
             True(!zero.ContainsKey("slot_type"));
             Equal("tight", zero["engagement"]);
             var stale = new Dictionary<string, string>(zero) { { "slot_type", "mount" } };
@@ -477,11 +503,10 @@ namespace SolidWorksAssetExporter.Core.Tests
 
         private static void BindingPublishedContentsField()
         {
-            const string uuid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
             var source = new Dictionary<string, string> { { PropertyRules.LegacyCanContain, " YES " } };
             True(!PropertyRules.ReadCanContain(source));
             Equal(0, PropertyRules.ValidateAssetConnectionProperties(source).Count);
-            var published = ExportCoordinator.PublishedAssetProperties(source, uuid, "容器", new string[0]);
+            var published = ExportCoordinator.PublishedAssetProperties(source, "容器");
             True(!PropertyRules.ReadCanContain(published));
             True(!published.ContainsKey("can_hold_contents"));
             True(!published.ContainsKey("can_contain"));
@@ -495,7 +520,7 @@ namespace SolidWorksAssetExporter.Core.Tests
             source[PropertyRules.CanContain] = " ";
             True(!PropertyRules.ReadCanContain(source));
             source[PropertyRules.CanContain] = "true";
-            var enabled = ExportCoordinator.PublishedAssetProperties(source, uuid, "容器", new string[0]);
+            var enabled = ExportCoordinator.PublishedAssetProperties(source, "容器");
             Equal("1", enabled[PropertyRules.CanContain]);
             True(!enabled.ContainsKey(PropertyRules.LegacyCanContain));
             True(ExportCoordinator.RegisteredPropertyDifferences(registered, enabled).Single().StartsWith(PropertyRules.CanContain));
@@ -638,15 +663,15 @@ namespace SolidWorksAssetExporter.Core.Tests
             child.Properties[PropertyRules.ConnectionInterface] = "样本.细胞";
             Throws<ValidationException>(() => InstanceBindingRules.ValidateConnection(parent, child));
 
-            var uuid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
-            parent.Properties[PropertyRules.AcceptsInterfaces] += ";" + uuid;
+            parent.Properties[PropertyRules.ConnectionInterface] = "内容物.培养基";
             parent.Properties[PropertyRules.LegacyAcceptsInterface] = "溶液;125ml锥形瓶盖;内容物.培养基";
-            var published = ExportCoordinator.PublishedAssetProperties(parent.Properties, uuid, "容器", new string[0]);
-            Equal(uuid, published[PropertyRules.AcceptsInterfaces]);
+            var published = ExportCoordinator.PublishedAssetProperties(parent.Properties, "容器");
+            True(!published.ContainsKey(PropertyRules.ConnectionInterface));
+            Equal("125ml锥形瓶盖;试剂瓶.50ml", published[PropertyRules.AcceptsInterfaces]);
             Equal("125ml锥形瓶盖", published[PropertyRules.LegacyAcceptsInterface]);
             Equal("溶液;125ml锥形瓶盖;内容物.培养基", parent.Properties[PropertyRules.LegacyAcceptsInterface]);
             parent.Properties[PropertyRules.LegacyAcceptsInterface] = "细胞样本;溶液";
-            published = ExportCoordinator.PublishedAssetProperties(parent.Properties, uuid, "容器", new string[0]);
+            published = ExportCoordinator.PublishedAssetProperties(parent.Properties, "容器");
             True(!published.ContainsKey(PropertyRules.LegacyAcceptsInterface));
         }
 
@@ -914,6 +939,92 @@ namespace SolidWorksAssetExporter.Core.Tests
             }
             finally { Directory.Delete(temp, true); }
         }
+
+        private static void BindingLabStructureKeepsSupportRelation()
+        {
+            var lab = Root();
+            lab.WorldTransformValue = BindingTransform(12, -3, 7, -0.5);
+            var workstation = Node("workstation", true, true);
+            workstation.Model.FileProperties[PropertyRules.IsWorkstation] = "1";
+            workstation.Model.FileProperties[PropertyRules.WorkstationName] = "Workstation";
+            workstation.WorldTransformValue = lab.WorldTransform.Multiply(BindingTransform(3, 2, 0, 0.7));
+            var group = Node("mounting-group", false, true);
+            group.WorldTransformValue = workstation.WorldTransform.Multiply(BindingTransform(-0.3, 1, 0.5, 0.2));
+            var structureOnly = Node("structure-only", false, true);
+            structureOnly.WorldTransformValue = group.WorldTransform.Multiply(BindingTransform(2, 0, 1, -0.2));
+            var frame = Node("structural-frame", true, false);
+            MarkAsset(frame, 3);
+            frame.Model.FileProperties[PropertyRules.ConnectionInterface] = "any";
+            frame.Model.FileProperties[PropertyRules.AcceptsInterfaces] = "any";
+            frame.WorldTransformValue = lab.WorldTransform.Multiply(BindingTransform(6, 2, 1, Math.PI / 2));
+            var tray = Node("workstation-tray", false, false);
+            MarkAsset(tray, 1);
+            tray.Model.FileProperties[PropertyRules.AssetClass] = "movable";
+            tray.Model.FileProperties[PropertyRules.ConnectionInterface] = "any";
+            tray.WorldTransformValue = frame.WorldTransform.Multiply(BindingTransform(0.1, 0.2, 0.3, 0.4));
+            lab.Add(workstation.Add(group.Add(structureOnly.Add(frame), tray)));
+
+            var scan = new AssemblyScanner().Scan(lab);
+            var builder = new ExportPlanBuilder();
+            var plan = builder.Build(scan, ProjectMeshFormat.Step);
+            var assetOnly = builder.Build(scan, ProjectMeshFormat.Step, false);
+            var exportedFrame = plan.Roots.Single(node => node.Source == frame);
+            var exportedWorkstation = plan.Roots.Single(node => node.Source == workstation);
+            var exportedGroup = exportedWorkstation.Children.Single();
+            var exportedTray = exportedGroup.Children.Single();
+            var assetOnlyFrame = assetOnly.Roots.Single().Children.Single().Children.Single(node => node.Source == structureOnly).Children.Single();
+            Equal(2, plan.Roots.Count);
+            Equal(ExportNodeKind.Group, exportedGroup.Kind);
+            Equal(group, exportedGroup.Source);
+            Equal(exportedGroup.Id, exportedTray.ParentId);
+            Equal(tray, exportedTray.Source);
+            Equal(string.Empty, exportedFrame.ParentId);
+            Equal(assetOnlyFrame.Id, exportedFrame.Id);
+            Equal(assetOnlyFrame.AssetId, exportedFrame.AssetId);
+            Equal(assetOnlyFrame.Source.InstancePath, exportedFrame.Source.InstancePath);
+            Equal(lab.InstancePath + "/workstation/mounting-group/structure-only/structural-frame", exportedFrame.Source.InstancePath);
+            Near(6, exportedFrame.Pose.Tx);
+            Near(2, exportedFrame.Pose.Ty);
+            Near(1, exportedFrame.Pose.Tz);
+            Near(Math.Sqrt(0.5), exportedFrame.Pose.Rotation.Z);
+            Near(Math.Sqrt(0.5), exportedFrame.Pose.Rotation.W);
+
+            exportedFrame.Properties = PropertyRules.Merge(frame.Model);
+            exportedTray.Properties = PropertyRules.Merge(tray.Model);
+            exportedTray.Properties[PropertyRules.ConnectionInterface] = "specific-mount";
+            Throws<ValidationException>(() => InstanceBindingRules.ValidateConnection(exportedFrame, exportedTray));
+            exportedTray.Properties[PropertyRules.ConnectionInterface] = "any";
+            exportedTray.Properties[PropertyRules.AcceptsInterfaces] = "any";
+            Throws<ValidationException>(() => InstanceBindingRules.ValidateConnection(exportedTray, exportedFrame));
+            var binding = new InstanceBinding
+            {
+                Parent = new BindingEndpoint { Reference = exportedFrame.Id },
+                Child = new BindingEndpoint { Reference = exportedTray.Id }
+            };
+            plan.Relations = InstanceBindingRules.Resolve(new[] { binding },
+                endpoint => endpoint.Reference == exportedFrame.Id ? exportedFrame : exportedTray, plan);
+            var outgoing = plan.Relations.Relations.Single();
+            Equal(exportedFrame.Id, outgoing.ParentNodeId);
+            Equal(exportedTray.Id, outgoing.ChildNodeId);
+            Near(0.1, outgoing.Pose.Tx);
+            Near(0.2, outgoing.Pose.Ty);
+            Near(0.3, outgoing.Pose.Tz);
+            Near(Math.Sin(0.2), outgoing.Pose.Qz);
+
+            var temp = TempDirectory();
+            try
+            {
+                var path = Path.Combine(temp, "assembly.xml");
+                AssemblyXmlWriter.Write(path, plan);
+                var xml = XDocument.Load(path);
+                var frameElement = xml.Descendants("node").Single(node => (string)node.Attribute("id") == exportedFrame.Id);
+                Equal(string.Empty, (string)frameElement.Attribute("parent_id"));
+                Equal(frame.Name, (string)frameElement.Attribute("name"));
+                plan.Relations.Validate(xml, plan.AssemblyUuid, plan.AssemblyVersion);
+            }
+            finally { Directory.Delete(temp, true); }
+        }
+
         private static void BindingPackageIdentity()
         {
             var f = new BindingFixture(); f.Apply("A", false, "T1"); var r = f.Export();
