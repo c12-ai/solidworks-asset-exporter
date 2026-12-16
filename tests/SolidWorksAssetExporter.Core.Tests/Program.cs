@@ -93,10 +93,13 @@ namespace SolidWorksAssetExporter.Core.Tests
             Run("Wanxiang Asset publish uses the 0.4.0 atomic API", WanxiangAssetPublishContract);
             Run("Wanxiang upload diagnostics include HTTP response without API key", WanxiangUploadDiagnosticsAreSafe);
             Run("Wanxiang upload log is readable and single-line", WanxiangUploadLogIsReadable);
-            Run("Wanxiang export atomically publishes Asset then uploads Project", WanxiangExportUsesAtomicPublication);
+            Run("Wanxiang publishes Asset even without preflight credentials", WanxiangExportUsesAtomicPublication);
+            Run("NAS failures preserve stage without exposing raw errors", WanxiangUploadReasons);
+            Run("Wanxiang retries pending upload result without changing the event", WanxiangResultReplay);
+            Run("Wanxiang can upload a checked package without parsing", WanxiangUploadOnly);
             Run("Wanxiang passes preflight before submitting the archive's uploaded report digest", WanxiangNotifiesParserAfterArchiveUpload);
             Run("Wanxiang keeps archive and parsing notification outcomes distinct", WanxiangDistinguishesParserNotificationFailure);
-            Run("Wanxiang skips parsing for rejected, review-needed, or failed preflights", WanxiangNonpassingPreflightKeepsArchive);
+            Run("Wanxiang withholds ZIP for rejected, review-needed, or failed preflights", WanxiangNonpassingPreflightBlocksArchive);
             Run("Wanxiang retries a timed-out preflight with the same body and idempotency key", WanxiangPreflightRetriesSameRequest);
             Run("Wanxiang refuses to forward preflight authorization to another origin", WanxiangPreflightRejectsForeignStatusUrl);
             Run("Wanxiang direct events remain compatible with project names", WanxiangDirectEventsKeepProjectNames);
@@ -2165,18 +2168,14 @@ namespace SolidWorksAssetExporter.Core.Tests
                     result = new WanxiangExportUploader().Upload(client, export, settings, progress.Add);
 
                 Equal(Path.GetFullPath(projectRoot), settings.ProjectExportRoot);
-                Equal(2, handler.Requests.Count);
+                Equal(1, handler.Requests.Count);
                 Equal("PUT /asset/" + uuid + "/v1", handler.Requests[0]);
-                Equal("PUT /archive/assembly_package/assembly/v1", handler.Requests[1]);
                 Equal(1, result.AssetDirectoriesUploaded);
                 Equal(1, result.AssetVersionsRegistered);
-                Equal(0, result.AssetVersionsAlreadyRegistered);
                 Equal("/asset/registry", result.RemoteRegistryPath);
-                True(result.AssemblyPreflight == null);
+                True(!string.IsNullOrEmpty(result.AssemblyPreflightError));
+                True(result.RemoteProjectDirectory == null);
                 True(progress.Any(value => value.Contains("Asset 1/1") && value.Contains("HTTP 201")));
-                True(progress.Any(value => value.Contains("正在打包 Wanxiang assembly_package")));
-                True(progress.Any(value => value.Contains("Wanxiang assembly_package 已收到 HTTP 200")));
-                True(progress.Contains("Wanxiang 上传完成：全部服务器响应均已收到并通过校验。"));
             }
             finally
             {
@@ -2218,6 +2217,84 @@ namespace SolidWorksAssetExporter.Core.Tests
             finally { Directory.Delete(assetRoot, true); }
         }
 
+        private static void WanxiangUploadReasons()
+        {
+            Equal("nas_asset_http_403", WanxiangAssemblyParserClient.UploadFailureCode(
+                new WanxiangDataServiceException(HttpStatusCode.Forbidden, "private"), true));
+            Equal("nas_assembly_http_409", WanxiangAssemblyParserClient.UploadFailureCode(
+                new WanxiangDataServiceException(HttpStatusCode.Conflict, "private"), false));
+            Equal("nas_assembly_timeout", WanxiangAssemblyParserClient.UploadFailureCode(new TaskCanceledException(), false));
+            Equal("nas_asset_network", WanxiangAssemblyParserClient.UploadFailureCode(new HttpRequestException(), true));
+            Equal("nas_asset_local_input", WanxiangAssemblyParserClient.UploadFailureCode(new FileNotFoundException(), true));
+            Equal("nas_assembly_unconfirmed", WanxiangAssemblyParserClient.UploadFailureCode(new InvalidDataException(), false));
+        }
+
+        private static void WanxiangResultReplay()
+        {
+            var root = TempDirectory();
+            var bodies = new List<string>();
+            try
+            {
+                using (var parser = new WanxiangAssemblyParserClient("https://parser.example", "provider-token",
+                    new DelegateHttpHandler(request =>
+                    {
+                        AssertParserRequestTarget(request);
+                        Equal(UploadResultsPath, request.RequestUri.AbsolutePath);
+                        bodies.Add(request.Content.ReadAsStringAsync().GetAwaiter().GetResult());
+                        if (bodies.Count == 1) throw new HttpRequestException("offline");
+                        return UploadResultAck(request, "failed");
+                    })))
+                {
+                    parser.ReportUpload(ParserFixtureAssemblyUuid, 2, ParserProjectCode, Guid.NewGuid().ToString("D"),
+                        false, value => { }, root, new WanxiangDataServiceException(HttpStatusCode.Forbidden, "private"), true);
+                    var saved = Directory.GetFiles(root, "*.json", SearchOption.AllDirectories).Single();
+                    True(!File.ReadAllText(saved).Contains("provider-token"));
+                    parser.RetryUploads(value => { }, root);
+                    Equal(2, bodies.Count);
+                    Equal(bodies[0], bodies[1]);
+                    True(bodies[0].Contains("nas_asset_http_403") && !bodies[0].Contains("private"));
+                    True(!File.Exists(saved));
+                }
+            }
+            finally { Directory.Delete(root, true); }
+        }
+
+        private static void WanxiangUploadOnly()
+        {
+            var root = TempDirectory();
+            try
+            {
+                var fixture = new BindingFixture();
+                var settings = ParserUploadSettings(root);
+                settings.NotifyAssemblyParser = false;
+                var directory = Path.Combine(settings.ProjectExportRoot, fixture.Plan.AssemblyUuid, "v2");
+                Directory.CreateDirectory(directory);
+                BindingWritePackage(directory, fixture);
+                var paths = new List<string>();
+                var parser = new DelegateHttpHandler(request =>
+                {
+                    paths.Add(request.RequestUri.AbsolutePath);
+                    if (request.RequestUri.AbsolutePath == CandidatePath) return PreflightAccepted();
+                    if (request.RequestUri.AbsolutePath == ParserPreflightStatusPath) return PreflightCompleted("pass");
+                    return UploadResultAck(request, "succeeded");
+                });
+                using (var client = new WanxiangDataClient(settings.WanxiangBaseUrl, settings.WanxiangApiKey,
+                    new DelegateHttpHandler(request =>
+                    {
+                        paths.Add("archive");
+                        return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"files_extracted\":3}") };
+                    })))
+                {
+                    var result = new WanxiangExportUploader().Upload(client,
+                        new ExportCompletion { ProjectDirectory = directory }, settings, null, parser);
+                    True(result.AssemblyPreflight.Passed);
+                    Equal(3, result.FilesExtracted);
+                    Equal(CandidatePath + "," + ParserPreflightStatusPath + ",archive," + UploadResultsPath, string.Join(",", paths));
+                }
+            }
+            finally { Directory.Delete(root, true); }
+        }
+
         private static void WanxiangNotifiesParserAfterArchiveUpload()
         {
             var root = TempDirectory();
@@ -2249,8 +2326,9 @@ namespace SolidWorksAssetExporter.Core.Tests
                 var parserHandler = new DelegateHttpHandler(request =>
                 {
                     requests.Add(request.Method + " " + request.RequestUri.AbsolutePath);
+                    if (request.RequestUri.AbsolutePath == UploadResultsPath) return UploadResultAck(request, "succeeded");
                     AssertParserRequestTarget(request);
-                    if (request.RequestUri.AbsolutePath == ParserPreflightsPath)
+                    if (request.RequestUri.AbsolutePath == CandidatePath)
                     {
                         AssertPreflightRequest(request, fixture.Plan.AssemblyUuid, 2, originalHash);
                         return PreflightAccepted();
@@ -2297,8 +2375,8 @@ namespace SolidWorksAssetExporter.Core.Tests
                     True(!string.IsNullOrEmpty(result.AssemblyParseEventId));
                     True(string.IsNullOrEmpty(result.AssemblyParseError));
                 }
-                Equal("PUT localhost,POST " + ParserPreflightsPath + ",GET " + ParserPreflightStatusPath +
-                    ",POST " + ParserEventsPath + ",POST " + ParserEventsPath, string.Join(",", requests));
+                Equal("POST " + CandidatePath + ",GET " + ParserPreflightStatusPath +
+                    ",PUT localhost,POST " + UploadResultsPath + ",POST " + ParserEventsPath + ",POST " + ParserEventsPath, string.Join(",", requests));
                 Equal(sentBodies[0], sentBodies[1]);
                 True(progress.Any(value => value.Contains("HTTP 202") && value.Contains("asj-example")));
                 True(originalHash != FileHash.Sha256(reportPath));
@@ -2320,10 +2398,16 @@ namespace SolidWorksAssetExporter.Core.Tests
                 var uploader = new WanxiangExportUploader();
                 var parserRequestCount = 0;
                 var notificationCount = 0;
+                var reports = new List<string>();
                 using (var parser = new DelegateHttpHandler(request =>
                 {
+                    if (request.RequestUri.AbsolutePath == UploadResultsPath)
+                    {
+                        reports.Add(request.Content.ReadAsStringAsync().GetAwaiter().GetResult());
+                        return UploadResultAck(request, parserRequestCount == 6 ? "succeeded" : "failed");
+                    }
                     parserRequestCount++;
-                    if (request.RequestUri.AbsolutePath == ParserPreflightsPath) return PreflightAccepted();
+                    if (request.RequestUri.AbsolutePath == CandidatePath) return PreflightAccepted();
                     if (request.RequestUri.AbsolutePath == ParserPreflightStatusPath) return PreflightCompleted("pass");
                     Equal(ParserEventsPath, request.RequestUri.AbsolutePath);
                     notificationCount++;
@@ -2339,7 +2423,7 @@ namespace SolidWorksAssetExporter.Core.Tests
                     using (var client = new WanxiangDataClient(settings.WanxiangBaseUrl, settings.WanxiangApiKey,
                         new ResponseHttpHandler(HttpStatusCode.Accepted, "{\"files_extracted\":0}")))
                         Throws<ValidationException>(() => uploader.Upload(client, export, settings, null, parser));
-                    Equal(0, parserRequestCount);
+                    Equal(4, parserRequestCount);
 
                     using (var client = new WanxiangDataClient(settings.WanxiangBaseUrl, settings.WanxiangApiKey,
                         new ResponseHttpHandler(HttpStatusCode.OK, "{\"files_extracted\":3}")))
@@ -2352,14 +2436,18 @@ namespace SolidWorksAssetExporter.Core.Tests
                         True(result.AssemblyParseError.Contains("409"));
                         True(!result.AssemblyParseError.Contains("provider-token"));
                     }
-                    Equal(3, parserRequestCount);
+                    Equal(3, reports.Count);
+                    True(reports[0].Contains("nas_assembly_http_503") && !reports[0].Contains("unavailable"));
+                    True(reports[1].Contains("nas_assembly_unconfirmed"));
+                    True(!reports[2].Contains("error_code"));
+                    Equal(7, parserRequestCount);
                     Equal(1, notificationCount);
                 }
             }
             finally { Directory.Delete(root, true); }
         }
 
-        private static void WanxiangNonpassingPreflightKeepsArchive()
+        private static void WanxiangNonpassingPreflightBlocksArchive()
         {
             var root = TempDirectory();
             try
@@ -2373,12 +2461,13 @@ namespace SolidWorksAssetExporter.Core.Tests
                 var completed = new[] { "reject", "needs_review" };
                 foreach (var outcome in completed.Concat(new[] { "failed" }))
                 {
+                    settings.NotifyAssemblyParser = outcome != "reject";
                     var paths = new List<string>();
                     var parser = new DelegateHttpHandler(request =>
                     {
                         AssertParserRequestTarget(request);
                         paths.Add(request.Method + " " + request.RequestUri.AbsolutePath);
-                        if (request.RequestUri.AbsolutePath == ParserPreflightsPath)
+                        if (request.RequestUri.AbsolutePath == CandidatePath)
                         {
                             AssertPreflightRequest(request, fixture.Plan.AssemblyUuid, 2, digest);
                             return PreflightAccepted();
@@ -2391,12 +2480,12 @@ namespace SolidWorksAssetExporter.Core.Tests
                         return PreflightCompleted(outcome);
                     });
                     using (var client = new WanxiangDataClient(settings.WanxiangBaseUrl, settings.WanxiangApiKey,
-                        new ResponseHttpHandler(HttpStatusCode.OK, "{\"files_extracted\":3}")))
+                        new DelegateHttpHandler(request => { throw new Exception("Unexpected archive upload"); })))
                     {
                         var result = new WanxiangExportUploader().Upload(client,
                             new ExportCompletion { ProjectDirectory = directory }, settings, null, parser);
-                        True(result.RemoteProjectDirectory.EndsWith(fixture.Plan.AssemblyUuid + "/v2", StringComparison.Ordinal));
-                        Equal(3, result.FilesExtracted);
+                        True(result.RemoteProjectDirectory == null);
+                        Equal(0, result.FilesExtracted);
                         True(string.IsNullOrEmpty(result.AssemblyParseEventId));
                         True(string.IsNullOrEmpty(result.AssemblyParseJobId));
                         True(string.IsNullOrEmpty(result.AssemblyParseError));
@@ -2422,7 +2511,7 @@ namespace SolidWorksAssetExporter.Core.Tests
                             True(((System.Collections.IEnumerable)action["scope"]).Cast<object>().SequenceEqual(new object[] { "A" }));
                         }
                     }
-                    Equal("POST " + ParserPreflightsPath + ",GET " + ParserPreflightStatusPath, string.Join(",", paths));
+                    Equal("POST " + CandidatePath + ",GET " + ParserPreflightStatusPath, string.Join(",", paths));
                 }
             }
             finally { Directory.Delete(root, true); }
@@ -2517,6 +2606,16 @@ namespace SolidWorksAssetExporter.Core.Tests
 
         private const string ParserEventsPath = "/api/v1/integrations/assembly-packages/events";
         private const string ParserPreflightsPath = "/api/v1/integrations/assembly-packages/preflights";
+        private const string UploadResultsPath = "/api/v1/integrations/assembly-packages/upload-results";
+        private static HttpResponseMessage UploadResultAck(HttpRequestMessage request, string status)
+        {
+            var body = ParseRequestJson(request.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult());
+            Equal(status, (string)body.Element("status"));
+            return new HttpResponseMessage(HttpStatusCode.Created) { Content = new StringContent(
+                "{\"event_id\":\"" + (string)body.Element("event_id") + "\"}") };
+        }
+
+        private const string CandidatePath = ParserPreflightsPath + "/candidate";
         private const string ParserPreflightId = "apf-example";
         private const string ParserPreflightStatusPath = ParserPreflightsPath + "/" + ParserPreflightId;
         private const string ParserProjectCode = "Existing-Project";
@@ -2535,6 +2634,16 @@ namespace SolidWorksAssetExporter.Core.Tests
             Equal("application/json", request.Content.Headers.ContentType.MediaType);
             True(Guid.ParseExact(request.Headers.GetValues("Idempotency-Key").Single(), "D") != Guid.Empty);
             var body = ParseRequestJson(request.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult());
+            if (request.RequestUri.AbsolutePath == CandidatePath)
+            {
+                var files = body.Element("files");
+                Equal(3, files.Elements().Count());
+                using (var raw = new MemoryStream(Convert.FromBase64String((string)files.Element("export_report"))))
+                    Equal(digest, FileHash.Sha256(raw));
+                True(Convert.FromBase64String((string)files.Element("assembly_xml")).Length > 0);
+                True(Convert.FromBase64String((string)files.Element("assembly_relations")).Length > 0);
+                files.Remove();
+            }
             Equal(5, body.Elements().Count());
             Equal("wanxiang.assembly-preflight/v1", (string)body.Element("schema_version"));
             Equal(uuid, (string)body.Element("assembly_uuid"));

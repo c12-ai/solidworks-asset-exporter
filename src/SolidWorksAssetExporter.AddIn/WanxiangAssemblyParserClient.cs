@@ -175,6 +175,85 @@ namespace SolidWorksAssetExporter.AddIn
             throw new ValidationException(failure + " 事件编号 " + notification.EventId + "。");
         }
 
+        // Partition pending results by destination. Never persist the provider credential.
+        // Send only the stage and a controlled cause. Exception text can contain paths or response bodies.
+        internal static string UploadFailureCode(Exception error, bool asset)
+        {
+            var stage = asset ? "nas_asset_" : "nas_assembly_";
+            var service = error as WanxiangDataServiceException;
+            if (service != null) return stage + "http_" + ((int)service.StatusCode).ToString(CultureInfo.InvariantCulture);
+            if (error is TimeoutException || error is System.Threading.Tasks.TaskCanceledException)
+                return stage + "timeout";
+            if (error is HttpRequestException || error is WebException) return stage + "network";
+            if (error is InvalidDataException || (!asset && error is ValidationException)) return stage + "unconfirmed";
+            if (error is ValidationException || error is FileNotFoundException || error is DirectoryNotFoundException)
+                return stage + "local_input";
+            return stage + "failed";
+        }
+
+        internal void ReportUpload(string uuid, int version, string projectCode, string operation, bool success,
+            Action<string> progress, string queueRoot = null, Exception failure = null, bool asset = false)
+        {
+            try
+            {
+                var message = new Dictionary<string, object>
+                {
+                    { "operation_id", operation }, { "event_id", Guid.NewGuid().ToString("D") },
+                    { "project", new { code = projectCode } }, { "assembly_uuid", uuid },
+                    { "assembly_version", version }, { "status", success ? "succeeded" : "failed" },
+                    { "occurred_at", DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture) }
+                };
+                if (!success)
+                {
+                    message.Add("error_code", UploadFailureCode(failure, asset));
+                    message.Add("summary", asset ? "资产发布未成功。" : "装配包上传未成功。");
+                }
+                var body = Encoding.UTF8.GetBytes(new JavaScriptSerializer().Serialize(message));
+                var directory = UploadQueue(queueRoot);
+                Directory.CreateDirectory(directory);
+                var path = Path.Combine(directory, operation + ".json");
+                File.WriteAllBytes(path + ".tmp", body);
+                File.Move(path + ".tmp", path);
+                if (!SendUploadResult(path))
+                    progress("上传结果已保留，稍后重试上报。");
+            }
+            catch (Exception)
+            {
+                progress("无法保存或上报上传结果，请检查网络及本地存储。");
+            }
+        }
+
+        private string UploadQueue(string root)
+        {
+            using (var stream = new MemoryStream(Encoding.UTF8.GetBytes(_eventsUri.AbsoluteUri)))
+                return Path.Combine(root ?? Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "SolidWorksAssetExporter", "upload-results", FileHash.Sha256(stream));
+        }
+
+        internal void RetryUploads(Action<string> progress, string queueRoot = null)
+        {
+            try
+            {
+                var directory = UploadQueue(queueRoot);
+                if (!Directory.Exists(directory)) return;
+                foreach (var path in Directory.EnumerateFiles(directory, "*.json").Take(5))
+                    if (!SendUploadResult(path)) break;
+            }
+            catch (Exception) { progress("历史上传结果补报未完成。"); }
+        }
+
+        private bool SendUploadResult(string path)
+        {
+            var target = new Uri(_eventsUri, "upload-results");
+            var payload = File.ReadAllBytes(path);
+            var response = SendPreflight(HttpMethod.Post, target, payload, null, TimeSpan.FromSeconds(3));
+            if (response.StatusCode != 200 && response.StatusCode != 201) return false;
+            var expected = ReadString(ReadPreflightJson(payload), "event_id");
+            if (expected == null || expected != ReadString(ReadPreflightJson(response.Body), "event_id")) return false;
+            File.Delete(path);
+            return true;
+        }
+
         public void Dispose() { _http.Dispose(); }
 
         public WanxiangAssemblyPreflightResult Preflight(string assemblyUuid, int assemblyVersion,
@@ -186,7 +265,7 @@ namespace SolidWorksAssetExporter.AddIn
 
         internal WanxiangAssemblyPreflightResult Preflight(string assemblyUuid, int assemblyVersion,
             string exportReportSha256, string projectCode, Action<string> progress, string idempotencyKey,
-            TimeSpan pollInterval, TimeSpan pollTimeout)
+            TimeSpan pollInterval, TimeSpan pollTimeout, CandidateFiles files = null)
         {
             Guid uuid, requestedKey;
             if (!Guid.TryParseExact(assemblyUuid, "D", out uuid) || assemblyVersion < 1)
@@ -208,6 +287,7 @@ namespace SolidWorksAssetExporter.AddIn
             };
             var submission = new PreflightRequest
             {
+                Files = files,
                 SchemaVersion = PreflightSchemaVersion,
                 AssemblyUuid = uuid.ToString("D"),
                 AssemblyVersion = assemblyVersion,
@@ -220,10 +300,10 @@ namespace SolidWorksAssetExporter.AddIn
                 new DataContractJsonSerializer(typeof(PreflightRequest)).WriteObject(stream, submission);
                 payload = stream.ToArray();
             }
-            if (payload.Length > 4096) throw new ValidationException("万象预检的请求体超过 4096 字节。");
+            if (files == null && payload.Length > 4096) throw new ValidationException("万象预检的请求体超过 4096 字节。");
 
             ReportPreflight(progress, "正在提交万象装配包预检。");
-            var response = SubmitPreflight(payload, result.IdempotencyKey);
+            var response = SubmitPreflight(payload, result.IdempotencyKey, files != null);
             if (response.StatusCode != (int)HttpStatusCode.Accepted)
                 return PreflightError(result, response);
             result.HttpStatusCode = response.StatusCode;
@@ -239,12 +319,12 @@ namespace SolidWorksAssetExporter.AddIn
             return PollPreflight(statusUri, result, pollInterval, pollTimeout);
         }
 
-        private PreflightHttpResult SubmitPreflight(byte[] payload, string key)
+        private PreflightHttpResult SubmitPreflight(byte[] payload, string key, bool local)
         {
             PreflightHttpResult response = null;
             for (var attempt = 1; attempt <= MaxAttempts; attempt++)
             {
-                response = SendPreflight(HttpMethod.Post, _preflightsUri, payload, key, RequestTimeout);
+                response = SendPreflight(HttpMethod.Post, local ? new Uri(_preflightsUri, PreflightsPath + "/candidate") : _preflightsUri, payload, key, RequestTimeout);
                 if (attempt == MaxAttempts || !response.IsRetryable) break;
                 var delay = TimeSpan.FromMilliseconds(250 * attempt);
                 if (response.RetryAfter > TimeSpan.FromSeconds(3)) break;
@@ -311,7 +391,7 @@ namespace SolidWorksAssetExporter.AddIn
             {
                 if (payload != null)
                 {
-                    request.Headers.Add("Idempotency-Key", key);
+                    if (key != null) request.Headers.Add("Idempotency-Key", key);
                     request.Content = new ByteArrayContent(payload);
                     request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
                 }
@@ -387,7 +467,8 @@ namespace SolidWorksAssetExporter.AddIn
             var status = response.StatusCode.Value;
             var message = "万象预检返回 HTTP " + status.ToString(CultureInfo.InvariantCulture) + "。";
             if (status == 401 || status == 403) message += "请检查解析服务提供方令牌。";
-            return ReadPreflightFailure(result, ReadObject(ReadPreflightJson(response.Body), "error"),
+            var body = ReadPreflightJson(response.Body);
+            return ReadPreflightFailure(result, ReadObject(body, "error") ?? ReadObject(body, "detail"),
                 "preflight_http_error", response.IsRetryable, message);
         }
 
@@ -517,8 +598,17 @@ namespace SolidWorksAssetExporter.AddIn
         }
 
         [DataContract]
+        internal sealed class CandidateFiles
+        {
+            [DataMember(Name = "export_report")] public string Report { get; set; }
+            [DataMember(Name = "assembly_xml")] public string Xml { get; set; }
+            [DataMember(Name = "assembly_relations")] public string Relations { get; set; }
+        }
+
+        [DataContract]
         private sealed class PreflightRequest
         {
+            [DataMember(Name = "files", EmitDefaultValue = false)] public CandidateFiles Files { get; set; }
             [DataMember(Name = "schema_version")] public string SchemaVersion { get; set; }
             [DataMember(Name = "assembly_uuid")] public string AssemblyUuid { get; set; }
             [DataMember(Name = "assembly_version")] public int AssemblyVersion { get; set; }

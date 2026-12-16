@@ -153,11 +153,11 @@ namespace SolidWorksAssetExporter.AddIn
         public WanxiangDirectoryUploadResult UploadDirectory(string localDirectory, string remoteDirectory,
             Action<string> progress)
         {
-            return UploadDirectory(localDirectory, remoteDirectory, progress, false);
+            return UploadDirectory(localDirectory, remoteDirectory, progress, null);
         }
 
         internal WanxiangDirectoryUploadResult UploadDirectory(string localDirectory, string remoteDirectory,
-            Action<string> progress, bool includeExportReport)
+            Action<string> progress, Func<ExportReport, string, WanxiangAssemblyParserClient.CandidateFiles, bool> allowUpload)
         {
             localDirectory = Path.GetFullPath(localDirectory);
             if (!Directory.Exists(localDirectory)) throw new DirectoryNotFoundException("待上传目录不存在：" + localDirectory);
@@ -173,7 +173,13 @@ namespace SolidWorksAssetExporter.AddIn
                 Diagnostic("PROJECT PACK COMPLETE bytes=" + archiveBytes.ToString(CultureInfo.InvariantCulture) +
                     " elapsed_ms=" + elapsed.ElapsedMilliseconds.ToString(CultureInfo.InvariantCulture));
                 string reportSha256 = null;
-                var report = includeExportReport ? ReadArchiveExportReport(archivePath, out reportSha256) : null;
+                ExportReport report = null;
+                if (allowUpload != null)
+                {
+                    var files = new WanxiangAssemblyParserClient.CandidateFiles();
+                    report = ReadArchiveExportReport(archivePath, files, out reportSha256);
+                    if (!allowUpload(report, reportSha256, files)) return null;
+                }
                 Report(progress, "Wanxiang assembly_package 打包完成（" + FormatBytes(archiveBytes) + "），正在发送到 Wanxiang...");
                 using (var stream = new FileStream(archivePath, FileMode.Open, FileAccess.Read, FileShare.Read))
                 using (var content = new StreamContent(stream))
@@ -190,7 +196,7 @@ namespace SolidWorksAssetExporter.AddIn
                         Report(progress, "Wanxiang assembly_package 已收到 HTTP " + ((int)response.StatusCode).ToString(
                             CultureInfo.InvariantCulture) + "，正在校验响应...");
                         EnsureSuccess(response, body);
-                        if (includeExportReport && response.StatusCode == HttpStatusCode.Accepted)
+                        if (allowUpload != null && response.StatusCode == HttpStatusCode.Accepted)
                             throw new ValidationException("数据服务已接收装配包上传请求（HTTP 202），尚未确认写入完成。");
                         var result = Deserialize<WanxiangDirectoryUploadResult>(body);
                         result.HttpStatusCode = (int)response.StatusCode;
@@ -563,22 +569,34 @@ namespace SolidWorksAssetExporter.AddIn
             }
         }
 
-        private static ExportReport ReadArchiveExportReport(string archivePath, out string sha256)
+        private static byte[] ReadMember(ZipArchive archive, string name, int maxMiB)
+        {
+            var entries = archive.Entries.Where(e => e.FullName == name).ToArray();
+            if (entries.Length != 1 || entries[0].Length > maxMiB * 1024 * 1024)
+                throw new ValidationException("装配包文件缺失、重复或过大：" + name);
+            using (var source = entries[0].Open())
+            using (var bytes = new MemoryStream())
+            {
+                source.CopyTo(bytes);
+                return bytes.ToArray();
+            }
+        }
+
+        private static ExportReport ReadArchiveExportReport(string archivePath,
+            WanxiangAssemblyParserClient.CandidateFiles files, out string sha256)
         {
             using (var stream = new FileStream(archivePath, FileMode.Open, FileAccess.Read, FileShare.Read))
             using (var archive = new ZipArchive(stream, ZipArchiveMode.Read))
+            using (var bytes = new MemoryStream(ReadMember(archive, "export-report.json", 4)))
             {
-                var entry = archive.GetEntry("export-report.json");
-                if (entry == null) throw new ValidationException("装配包 ZIP 缺少 export-report.json。");
-                using (var source = entry.Open())
-                using (var report = new MemoryStream())
-                {
-                    source.CopyTo(report);
-                    report.Position = 0;
-                    sha256 = FileHash.Sha256(report);
-                    report.Position = 0;
-                    return JsonFile.Read<ExportReport>(report);
-                }
+                sha256 = FileHash.Sha256(bytes);
+                bytes.Position = 0;
+                var report = JsonFile.Read<ExportReport>(bytes);
+                var xml = "assembly_" + report.AssemblyUuid + "_v" + report.AssemblyVersion.ToString(CultureInfo.InvariantCulture) + ".xml";
+                files.Report = Convert.ToBase64String(bytes.ToArray());
+                files.Xml = Convert.ToBase64String(ReadMember(archive, xml, 16));
+                files.Relations = Convert.ToBase64String(ReadMember(archive, "assembly-relations.json", 4));
+                return report;
             }
         }
 

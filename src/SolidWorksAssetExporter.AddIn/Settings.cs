@@ -72,7 +72,7 @@ namespace SolidWorksAssetExporter.AddIn
 
         public void ValidateAssemblyParser()
         {
-            if (!NotifyAssemblyParser || !UploadAfterExport || !ExportProject) return;
+            if (!UploadAfterExport || !ExportProject) return;
             ValidateAssemblyPreflight(AssemblyParserProjectCode);
         }
 

@@ -382,9 +382,8 @@ namespace SolidWorksAssetExporter.AddIn
             settings.ExportProject = (bool?)McpProtocol.Value(args, "export_project") ?? settings.ExportProject;
             settings.UploadAfterExport = !preview && (bool?)McpProtocol.Value(args, "upload") == true;
             if (preview) settings.SaveRegistryLocally = false;
-            if (settings.UploadAfterExport && settings.ExportProject && settings.NotifyAssemblyParser)
+            if (settings.UploadAfterExport && settings.ExportProject)
                 settings.AssemblyParserProviderToken = new AssemblyParserTokenStore().Load();
-            settings.ValidateAssemblyParser();
             var registry = await Task.Run(() => _coordinator.FetchWanxiangRegistry(settings));
             RequireContext(doc, args);
             var analysis = _coordinator.Analyze(settings, registry);

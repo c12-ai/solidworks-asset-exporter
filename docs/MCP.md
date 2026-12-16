@@ -89,7 +89,7 @@ tool_timeout_sec = 1800
 
 ## Wanxiang 发布与 239 预检
 
-`asset_export_preview` 检查本地 CAD 和导出条件。启用自动提交解析后，`asset_export` 在 Data Service 确认资产版本和装配包上传成功后，对该版本发起 239 预检。收到 `pass` 后才提交 `/events`。`reject`、`needs_review` 或预检失败时，已上传文件保留。上传结果、预检回执与解析通知回执分别报告。 [发布与通知说明](../README.md#装配包上传后自动提交解析)
+`asset_export_preview` 检查本地 CAD 和导出条件。`asset_export` 上传装配包时先发布或复用对象，再强制执行上传前预检。仅 `pass` 后发送装配包，其他结论保留已发布对象。自动提交解析选项仅控制上传成功后的 `/events`。 [发布与通知说明](../README.md#装配包上传后自动提交解析)
 
 `asset_upload_preflight` 独立检查已上传版本。必须传入 `assembly_uuid` 和正整数 `assembly_version`。省略 `project_code` 时使用插件保存的项目编号。可选的 `idempotency_key` 用于重试同一次预检，重试时保持项目编号和装配身份一致。工具读取 Data Service 中该版本的 `export-report.json` 原始字节并计算 SHA-256，使用插件保存的 239 解析服务地址和装配提供方令牌提交预检。
 

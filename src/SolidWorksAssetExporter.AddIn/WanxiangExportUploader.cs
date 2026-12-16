@@ -39,7 +39,6 @@ namespace SolidWorksAssetExporter.AddIn
             if (settings == null) throw new ArgumentNullException("settings");
             settings.Validate();
             if (!settings.UploadAfterExport) throw new ValidationException("当前设置未启用导出后上传。");
-            settings.ValidateAssemblyParser();
 
             var log = WanxiangUploadLog.Create();
             log.Write("SESSION START base_url=" + settings.WanxiangBaseUrl + " export_project=" +
@@ -87,7 +86,6 @@ namespace SolidWorksAssetExporter.AddIn
             if (settings == null) throw new ArgumentNullException("settings");
             settings.Validate();
             if (!settings.UploadAfterExport) throw new ValidationException("当前设置未启用导出后上传。");
-            settings.ValidateAssemblyParser();
             return UploadCore(client, localExport, settings, progress, null, parserHandler);
         }
 
@@ -96,22 +94,13 @@ namespace SolidWorksAssetExporter.AddIn
         {
             if (client == null) throw new ArgumentNullException("client");
             var completion = new WanxiangUploadCompletion();
-            var remoteProjectRoot = WanxiangRemoteLayout.AssemblyPackage;
+            var operation = Guid.NewGuid().ToString("D");
             var remoteRegistry = WanxiangRemoteLayout.AssetRegistryEndpoint;
             var downloadedRegistry = Path.Combine(Path.GetTempPath(), "wanxiang-registry-" +
                 Guid.NewGuid().ToString("N") + ".json");
 
             try
             {
-                // Validate before the first HTTP publication, including relations hashes and
-                // identity. A file changed after local export must not enter the upload ZIP.
-                if (settings.ExportProject)
-                {
-                    if (string.IsNullOrWhiteSpace(localExport.ProjectDirectory))
-                        throw new ValidationException("本地导出结果缺少装配包目录。");
-                    var report = JsonFile.Read<ExportReport>(Path.Combine(localExport.ProjectDirectory, "export-report.json"));
-                    ProjectReportValidator.Inspect(localExport.ProjectDirectory, report.AssemblyUuid, report.AssemblyVersion, report.ContentFingerprint);
-                }
                 var assetDirectories = new HashSet<string>((localExport.AssetDirectories ?? new List<string>())
                     .Select(Path.GetFullPath), StringComparer.OrdinalIgnoreCase);
                 var registrations = (localExport.AssetRegistrations ?? new List<AssetRegistration>())
@@ -122,41 +111,39 @@ namespace SolidWorksAssetExporter.AddIn
                     throw new ValidationException("本地 Asset 目录与待发布版本数量不一致，拒绝上传不完整批次。");
                 Report(progress, log, "准备上传 " + registrations.Count.ToString(CultureInfo.InvariantCulture) +
                     " 个 Asset" + (settings.ExportProject ? " 和 1 个 Wanxiang assembly_package。" : "；本次不上传 assembly_package。"));
-                for (var index = 0; index < registrations.Count; index++)
+                try
                 {
-                    var registration = registrations[index];
-                    var directory = Path.GetFullPath(Path.Combine(settings.AssetLibraryRoot,
-                        registration.Uuid, "v" + registration.Version.ToString(CultureInfo.InvariantCulture)));
-                    if (!assetDirectories.Contains(directory))
-                        throw new ValidationException("待发布 Asset 缺少对应的本地版本目录：" +
-                            registration.AssetId);
-                    var ordinal = (index + 1).ToString(CultureInfo.InvariantCulture) + "/" +
-                        registrations.Count.ToString(CultureInfo.InvariantCulture);
-                    Report(progress, log, "正在上传 Asset " + ordinal + "：" + registration.AssetId);
-                    var published = client.PublishAssetVersion(directory, registration.Uuid,
-                        registration.Version, registration.ContentFingerprint, registration.Name);
-                    completion.AssetDirectoriesUploaded++;
-                    if (published.Status == "registered") completion.AssetVersionsRegistered++;
-                    else completion.AssetVersionsAlreadyRegistered++;
-                    Report(progress, log, "Asset " + ordinal + " 已收到 HTTP " +
-                        published.HttpStatusCode.ToString(CultureInfo.InvariantCulture) + "（" +
-                        published.Status + "）：" + registration.AssetId);
+                    for (var index = 0; index < registrations.Count; index++)
+                    {
+                        var registration = registrations[index];
+                        var directory = Path.GetFullPath(Path.Combine(settings.AssetLibraryRoot,
+                            registration.Uuid, "v" + registration.Version.ToString(CultureInfo.InvariantCulture)));
+                        if (!assetDirectories.Contains(directory))
+                            throw new ValidationException("待发布 Asset 缺少对应的本地版本目录：" +
+                                registration.AssetId);
+                        var ordinal = (index + 1).ToString(CultureInfo.InvariantCulture) + "/" +
+                            registrations.Count.ToString(CultureInfo.InvariantCulture);
+                        Report(progress, log, "正在上传 Asset " + ordinal + "：" + registration.AssetId);
+                        var published = client.PublishAssetVersion(directory, registration.Uuid,
+                            registration.Version, registration.ContentFingerprint, registration.Name);
+                        completion.AssetDirectoriesUploaded++;
+                        if (published.Status == "registered") completion.AssetVersionsRegistered++;
+                        else completion.AssetVersionsAlreadyRegistered++;
+                        Report(progress, log, "Asset " + ordinal + " 已收到 HTTP " +
+                            published.HttpStatusCode.ToString(CultureInfo.InvariantCulture) + "（" +
+                            published.Status + "）：" + registration.AssetId);
+                    }
+                }
+                catch (Exception error)
+                {
+                    if (settings.ExportProject)
+                        ReportAssetFailure(localExport, settings, operation, progress, log, parserHandler, error);
+                    throw;
                 }
 
                 if (settings.ExportProject)
                 {
-                    if (string.IsNullOrWhiteSpace(localExport.ProjectDirectory))
-                        throw new ValidationException("已选择导出 assembly_package，但本地导出结果缺少装配包目录。");
-                    var projectRelative = PathPolicy.RelativeTo(settings.ProjectExportRoot, localExport.ProjectDirectory).Replace('\\', '/');
-                    var remoteProject = WanxiangRemotePath.Combine(remoteProjectRoot, projectRelative);
-                    Report(progress, log, "Asset 上传完成，开始处理 Wanxiang assembly_package：" + remoteProject);
-                    var projectResult = client.UploadDirectory(localExport.ProjectDirectory, remoteProject,
-                        delegate(string message) { Report(progress, log, message); }, settings.NotifyAssemblyParser);
-                    completion.FilesExtracted += projectResult.FilesExtracted;
-                    completion.BytesWritten += projectResult.BytesWritten;
-                    completion.RemoteProjectDirectory = remoteProject;
-                    if (settings.NotifyAssemblyParser)
-                        NotifyAssemblyParser(settings, projectResult, completion, progress, log, parserHandler);
+                    UploadProject(client, localExport, settings, completion, progress, log, parserHandler, operation);
                 }
 
                 if (settings.SaveRegistryLocally)
@@ -169,7 +156,7 @@ namespace SolidWorksAssetExporter.AddIn
                 completion.RemoteRegistryPath = remoteRegistry;
                 if (!string.IsNullOrEmpty(completion.AssemblyPreflightError) ||
                     completion.AssemblyPreflight != null && !completion.AssemblyPreflight.Passed)
-                    Report(progress, log, "Wanxiang 文件上传完成，装配包自查未通过，解析通知待提交。");
+                    Report(progress, log, "对象已就绪，装配包自查未通过，装配包未上传。");
                 else
                     Report(progress, log, string.IsNullOrEmpty(completion.AssemblyParseError)
                         ? "Wanxiang 上传完成：全部服务器响应均已收到并通过校验。"
@@ -182,29 +169,73 @@ namespace SolidWorksAssetExporter.AddIn
             }
         }
 
-        private static void NotifyAssemblyParser(ExporterSettings settings, WanxiangDirectoryUploadResult projectResult,
-            WanxiangUploadCompletion completion, Action<string> progress, WanxiangUploadLog log, HttpMessageHandler handler)
+        private static void ReportAssetFailure(ExportCompletion local, ExporterSettings settings, string operation,
+            Action<string> progress, WanxiangUploadLog log, HttpMessageHandler handler, Exception error)
         {
-            Report(progress, log, "装配包及引用的 Asset 已上传，正在请求万象自查...");
             try
             {
+                settings.ValidateAssemblyParser();
+                var report = JsonFile.Read<ExportReport>(Path.Combine(local.ProjectDirectory, "export-report.json"));
+                using (var parser = new WanxiangAssemblyParserClient(settings.AssemblyParserBaseUrl,
+                    settings.AssemblyParserProviderToken, handler))
+                    parser.ReportUpload(report.AssemblyUuid, report.AssemblyVersion, settings.AssemblyParserProjectCode,
+                        operation, false, message => Report(progress, log, message), failure: error, asset: true);
+            }
+            catch (Exception)
+            {
+                if (log != null) log.Write("无法上报对象上传失败，请核对装配信息和自查配置。");
+            }
+        }
+
+        private static void UploadProject(WanxiangDataClient client, ExportCompletion local, ExporterSettings settings,
+            WanxiangUploadCompletion completion, Action<string> progress, WanxiangUploadLog log, HttpMessageHandler handler, string operation)
+        {
+            try
+            {
+                settings.ValidateAssemblyParser();
+                if (string.IsNullOrWhiteSpace(local.ProjectDirectory))
+                    throw new ValidationException("本地导出结果缺少装配包目录。");
+                var report = JsonFile.Read<ExportReport>(Path.Combine(local.ProjectDirectory, "export-report.json"));
+                ProjectReportValidator.Inspect(local.ProjectDirectory, report.AssemblyUuid, report.AssemblyVersion, report.ContentFingerprint);
+                var relative = PathPolicy.RelativeTo(settings.ProjectExportRoot, local.ProjectDirectory).Replace('\\', '/');
+                var expected = report.AssemblyUuid + "/v" + report.AssemblyVersion.ToString(CultureInfo.InvariantCulture);
+                if (relative != expected) throw new ValidationException("装配包目录与报告中的编号或版本不符。");
+                var remote = WanxiangRemotePath.Combine(WanxiangRemoteLayout.AssemblyPackage, relative);
                 using (var parser = new WanxiangAssemblyParserClient(settings.AssemblyParserBaseUrl,
                     settings.AssemblyParserProviderToken, handler))
                 {
-                    var report = projectResult.ExportReport;
-                    var preflight = parser.Preflight(report.AssemblyUuid, report.AssemblyVersion,
-                        projectResult.ExportReportSha256, settings.AssemblyParserProjectCode,
-                        message => Report(progress, log, message));
-                    completion.AssemblyPreflight = preflight;
-                    Report(progress, log, "万象装配包自查 " + (preflight.Verdict ?? preflight.Status) +
-                        "，自查 ID " + (preflight.PreflightId ?? "<待确认>") +
-                        "，幂等键 " + preflight.IdempotencyKey + "。");
-                    if (preflight.ErrorCode != null)
-                        Report(progress, log, "自查错误 " + preflight.ErrorCode + "，" + preflight.ErrorMessage);
-                    if (!preflight.Passed) return;
-
-                    Report(progress, log, "万象装配包自查通过，正在提交解析任务...");
-                    var receipt = parser.Notify(report.AssemblyUuid, report.AssemblyVersion, projectResult.ExportReportSha256,
+                    Action<string> update = message => Report(progress, log, message);
+                    parser.RetryUploads(update);
+                    WanxiangDirectoryUploadResult uploaded;
+                    try
+                    {
+                        uploaded = client.UploadDirectory(local.ProjectDirectory, remote, update, (packed, digest, files) =>
+                        {
+                            if (packed.AssemblyUuid != report.AssemblyUuid || packed.AssemblyVersion != report.AssemblyVersion)
+                                throw new ValidationException("装配包在打包期间发生变化，请重新导出。");
+                            var check = parser.Preflight(packed.AssemblyUuid, packed.AssemblyVersion, digest,
+                                settings.AssemblyParserProjectCode, update, null, TimeSpan.FromSeconds(1), TimeSpan.FromMinutes(2), files);
+                            completion.AssemblyPreflight = check;
+                            update("装配包自查 " + (check.Verdict ?? check.Status) + " " + check.PreflightId + " " + check.ErrorMessage);
+                            return check.Passed;
+                        });
+                    }
+                    catch (Exception error)
+                    {
+                        if (completion.AssemblyPreflight != null && completion.AssemblyPreflight.Passed)
+                            parser.ReportUpload(report.AssemblyUuid, report.AssemblyVersion, settings.AssemblyParserProjectCode,
+                                operation, false, update, failure: error);
+                        throw;
+                    }
+                    if (uploaded == null) return;
+                    completion.FilesExtracted += uploaded.FilesExtracted;
+                    completion.BytesWritten += uploaded.BytesWritten;
+                    completion.RemoteProjectDirectory = remote;
+                    parser.ReportUpload(report.AssemblyUuid, report.AssemblyVersion, settings.AssemblyParserProjectCode,
+                        operation, true, update);
+                    if (!settings.NotifyAssemblyParser) return;
+                    update("装配包上传完成，正在提交解析任务...");
+                    var receipt = parser.Notify(report.AssemblyUuid, report.AssemblyVersion, uploaded.ExportReportSha256,
                         settings.AssemblyParserProjectCode, null);
                     completion.AssemblyParseEventId = receipt.EventId;
                     completion.AssemblyParseJobId = receipt.JobId;
@@ -213,6 +244,7 @@ namespace SolidWorksAssetExporter.AddIn
             }
             catch (ValidationException ex)
             {
+                if (completion.AssemblyPreflight != null && completion.RemoteProjectDirectory == null) throw;
                 if (completion.AssemblyPreflight == null)
                 {
                     completion.AssemblyPreflightError = ex.Message;

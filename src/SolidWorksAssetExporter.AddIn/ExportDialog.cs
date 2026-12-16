@@ -153,7 +153,7 @@ namespace SolidWorksAssetExporter.AddIn
 
         private void AddParserOptions(TableLayoutPanel layout)
         {
-            _notifyParser.Text = "上传后自查，通过后提交解析";
+            _notifyParser.Text = "装配包上传后自动提交解析";
             _notifyParser.AutoSize = true;
             _notifyParser.Dock = DockStyle.Fill;
             _notifyParser.CheckedChanged += delegate { UpdateParserControls(); };
@@ -361,15 +361,9 @@ namespace SolidWorksAssetExporter.AddIn
         {
             if (_analysis == null || (McpRunning != null && McpRunning())) return;
             var settings = ReadSettings();
-            try { settings.ValidateAssemblyParser(); }
-            catch (ValidationException ex)
-            {
-                MessageBox.Show(this, ex.Message, "请检查解析设置", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                return;
-            }
             var details = _analysis.Preview;
-            if (settings.NotifyAssemblyParser && settings.UploadAfterExport && settings.ExportProject)
-                details += "\r\n\r\n上传后先运行万象自查，通过后提交解析。\r\n服务地址 " +
+            if (settings.UploadAfterExport && settings.ExportProject)
+                details += "\r\n\r\n先上传对象，万象自查通过后才上传装配包。\r\n服务地址 " +
                     settings.AssemblyParserBaseUrl + "\r\nWanxiang 项目编号 " + settings.AssemblyParserProjectCode;
             if (ShowDetails(Text, "确认执行以下导出？", details, "确认导出") != DialogResult.OK) return;
             var localCompleted = false;
@@ -412,7 +406,7 @@ namespace SolidWorksAssetExporter.AddIn
                 var uploadText = upload == null ? "未启用" : string.Format(
                     "完成（Asset 原子发布 {0}，新注册 {1}，幂等复用 {2}，Wanxiang assembly_package {3}，注册表 {4}）\r\n上传日志: {5}",
                     upload.AssetDirectoriesUploaded, upload.AssetVersionsRegistered,
-                    upload.AssetVersionsAlreadyRegistered, upload.RemoteProjectDirectory,
+                    upload.AssetVersionsAlreadyRegistered, upload.RemoteProjectDirectory ?? "未上传",
                     upload.RemoteRegistryPath, upload.UploadLogPath);
                 var parseFailed = upload != null && !string.IsNullOrWhiteSpace(upload.AssemblyParseError);
                 var parseAccepted = upload != null && !string.IsNullOrWhiteSpace(upload.AssemblyParseJobId);
@@ -422,7 +416,7 @@ namespace SolidWorksAssetExporter.AddIn
                 if (preflight != null)
                     uploadText += "\r\n装配包自查 " + (preflight.Verdict ?? preflight.Status) +
                         "\r\n自查 ID " + (preflight.PreflightId ?? "待确认") + "\r\n幂等键 " + preflight.IdempotencyKey;
-                if (preflightHeld) uploadText += "\r\n解析通知待提交。";
+                if (preflightHeld) uploadText += "\r\n装配包未上传。";
                 if (parseFailed) uploadText += "\r\n解析通知失败：" + upload.AssemblyParseError;
                 else if (parseAccepted) uploadText += "\r\nWanxiang 已受理解析任务 " + upload.AssemblyParseJobId +
                     "\r\n事件 ID：" + upload.AssemblyParseEventId;
@@ -435,13 +429,13 @@ namespace SolidWorksAssetExporter.AddIn
                 if (preflightHeld)
                 {
                     var findings = preflight == null ? preflightError : Mcp.McpProtocol.Json().Serialize(preflight);
-                    ShowDetails("装配包自查结果", "文件已上传，请检查万象返回的自查结果。", resultText + "\r\n\r\n" + findings);
+                    ShowDetails("装配包自查结果", "对象已就绪，装配包未上传。请检查以下问题。", resultText + "\r\n\r\n" + findings);
                 }
                 else
                     MessageBox.Show(this, resultText, Text, MessageBoxButtons.OK,
                         parseFailed ? MessageBoxIcon.Warning : MessageBoxIcon.Information);
                 _analysis = null; _export.Enabled = false;
-                _status.Text = preflightHeld ? "文件上传完成，解析通知待提交。" :
+                _status.Text = preflightHeld ? "对象已就绪，装配包未上传。" :
                     parseFailed ? "上传完成，解析通知失败。请查看上传日志。" :
                     parseAccepted ? "上传完成，Wanxiang 已受理解析任务。" : "导出完成。";
                 _status.ForeColor = parseFailed || preflightHeld ? Color.DarkRed : Color.DarkGreen;
@@ -563,7 +557,7 @@ namespace SolidWorksAssetExporter.AddIn
         private void UpdateParserControls()
         {
             var canNotify = _exportProject.Checked && _upload.Checked;
-            var showOptions = canNotify && _notifyParser.Checked;
+            var showOptions = canNotify;
             _notifyParser.Enabled = canNotify && !_busy;
             _parserOptions.Enabled = !_busy;
             _parserOptions.Visible = showOptions;

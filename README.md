@@ -276,19 +276,21 @@ Asset、装配包几何节点都是叶节点；Group 没有 mesh。装配包几�
 
 ### 装配包上传后自动提交解析
 
-同时启用装配包导出和导出后上传时，可以勾选“上传装配包后自动提交解析”。此选项默认关闭。填写 239 的解析服务根地址、装配提供方令牌和 Wanxiang 项目编号。原来使用项目名称的配置需改填该项目的编号。提供方令牌与 Data Service API key 分开保存，由当前 Windows 用户的 DPAPI 加密。
+上传装配包时必须先自查。可勾选“装配包上传后自动提交解析”，默认关闭。填写 239 的解析服务根地址、装配提供方令牌和 Wanxiang 项目编号。原来使用项目名称的配置需改填该项目的编号。提供方令牌与 Data Service API key 分开保存，由当前 Windows 用户的 DPAPI 加密。
 
 #### 发布顺序
 
-1. Data Service 先确认所有引用资产版本及装配包上传成功。
-2. 启用自动提交时，插件向 239 发送 `POST /api/v1/integrations/assembly-packages/preflights`，对已上传的确切装配 UUID 与版本预检。预检 HTTP `202` 表示请求已受理。插件等待预检结论 `pass` 再提交解析通知。`reject`、`needs_review` 或预检调用失败时，上传结果和日志会记录已有的预检 ID、状态和检查发现，已上传文件保留。
-3. 预检通过后，插件调用 `POST /api/v1/integrations/assembly-packages/events` 提交 v2 事件。请求携带装配 UUID、版本、项目编号及 ZIP 内 `export-report.json` 原始字节的 SHA-256。相同装配版本、报告和项目编号会生成相同的 `event_id`。临时网络或服务故障时，插件会用同一事件有限重试。
+1. 发布或复用资产。仅上传资产时无需万象预检。
+2. 将本地 ZIP 中的报告、装配 XML 和关系文件提交给 `POST /api/v1/integrations/assembly-packages/preflights/candidate`。同 UUID 的版本须高于 NAS 已有最高版本。只有自查完成并返回 `pass` 才上传这份 ZIP。拒绝、待确认和服务失败均保留已发布资产及本地文件。
+3. 确认整包写入后向万象报告实际结果。上传失败时用 `nas_asset_*` 或 `nas_assembly_*` 区分资产发布和装配包写入，按 HTTP 状态、请求超时、网络故障或回执异常等分类。上报不包含原始异常、路径或服务响应。超时或回执异常时，请先核对 NAS 是否已写入。未确认的上报按服务地址保存在本机，下次装配包上传时补报。启用自动提交解析后，插件调用 `POST /api/v1/integrations/assembly-packages/events` 提交 v2 事件。请求携带装配 UUID、版本、项目编号及 ZIP 内 `export-report.json` 原始字节的 SHA-256。相同装配版本、报告和项目编号会生成相同的 `event_id`。临时网络或服务故障时，插件会用同一事件有限重试。
 
 上传结果、239 预检结果和解析通知结果分别记录。解析通知返回 HTTP `202` 时，表示后台任务已受理，导出窗口会显示任务 ID 和事件 ID。普通上传保持自动提交选项关闭。 [MCP 发布说明](docs/MCP.md#wanxiang-发布与-239-预检)
 
 已经上传的装配包可用 MCP `asset_upload_preflight` 独立提交 239 预检。该工具用 Data Service 中确切版本的导出报告计算摘要，只创建或复用预检记录。
 
 ## 构建与测试
+
+[真实装配包回放](tests/replay/README.md)可在没有 SOLIDWORKS 的环境中，从已有导出文件运行插件上传、万象预检、数据服务写入及正式解析。测试使用本机隔离服务。
 
 机器人 UUID 和 NAS 参考解析器另有 20 项 Python 标准库测试（Python 3.8+，无需第三方依赖），已接入 CI：
 
