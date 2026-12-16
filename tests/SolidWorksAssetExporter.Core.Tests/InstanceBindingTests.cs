@@ -50,6 +50,7 @@ namespace SolidWorksAssetExporter.Core.Tests
             Run("Binding AT-23 cross-group rotation computes parent-relative pose", BindingRotatedPose);
             Run("Binding AT-24 relative quaternion and common outer transform", BindingOuterTransform);
             Run("Binding AT-25 CAD hierarchy and poses remain unchanged", BindingPreservesXml);
+            Run("Direct workstation structures retain local pose and support bindings", BindingWorkstationStructureKeepsParent);
             Run("Nested structures belong to the Lab while preserving pose and outgoing bindings", BindingLabStructureKeepsSupportRelation);
             Run("Binding AT-22 same-package node IDs and identity are validated", BindingPackageIdentity);
             Run("Binding AT-27 corrupt or missing relation files cannot be reused", BindingReportValidation);
@@ -940,6 +941,75 @@ namespace SolidWorksAssetExporter.Core.Tests
             finally { Directory.Delete(temp, true); }
         }
 
+        private static void BindingWorkstationStructureKeepsParent()
+        {
+            var lab = Root();
+            lab.WorldTransformValue = BindingTransform(12, -3, 7, -0.5);
+            var workstation = Node("workstation", true, true);
+            workstation.Model.FileProperties[PropertyRules.IsWorkstation] = "1";
+            workstation.Model.FileProperties[PropertyRules.WorkstationName] = "Workstation";
+            workstation.WorldTransformValue = lab.WorldTransform.Multiply(BindingTransform(3, 2, 0, 0.7));
+            var frame = Node("table", true, false);
+            MarkAsset(frame, 3);
+            frame.Model.FileProperties[PropertyRules.AcceptsInterfaces] = "any";
+            frame.WorldTransformValue = workstation.WorldTransform.Multiply(BindingTransform(1, -2, 0.5, Math.PI / 2));
+            var tray = Node("tray", false, false);
+            MarkAsset(tray, 1);
+            tray.Model.FileProperties[PropertyRules.AssetClass] = "movable";
+            tray.Model.FileProperties[PropertyRules.ConnectionInterface] = "any";
+            tray.WorldTransformValue = frame.WorldTransform.Multiply(BindingTransform(0.1, 0.2, 0.3, 0.4));
+            lab.Add(workstation.Add(frame, tray));
+
+            var scan = new AssemblyScanner().Scan(lab);
+            var builder = new ExportPlanBuilder();
+            var plan = builder.Build(scan, ProjectMeshFormat.Step);
+            var station = plan.Roots.Single();
+            Equal(ExportNodeKind.Workstation, station.Kind);
+            var table = station.Children.Single(node => node.Source == frame);
+            var load = station.Children.Single(node => node.Source == tray);
+            var original = builder.Build(scan, ProjectMeshFormat.Step, false).Roots.Single()
+                .Children.Single(node => node.Source == frame);
+            Equal(original.Id, table.Id);
+            Equal(original.AssetId, table.AssetId);
+            Equal(station.Id, table.ParentId);
+            Equal(station.Id, load.ParentId);
+
+            table.Properties = PropertyRules.Merge(frame.Model);
+            load.Properties = PropertyRules.Merge(tray.Model);
+            var binding = new InstanceBinding
+            {
+                Parent = new BindingEndpoint { Reference = table.Id },
+                Child = new BindingEndpoint { Reference = load.Id }
+            };
+            plan.Relations = InstanceBindingRules.Resolve(new[] { binding },
+                endpoint => endpoint.Reference == table.Id ? table : load, plan);
+            var relation = plan.Relations.Relations.Single();
+            Equal(table.Id, relation.ParentNodeId);
+            Equal(load.Id, relation.ChildNodeId);
+            Near(0.1, relation.Pose.Tx);
+            Near(0.2, relation.Pose.Ty);
+            Near(0.3, relation.Pose.Tz);
+            Near(Math.Sin(0.2), relation.Pose.Qz);
+
+            var temp = TempDirectory();
+            try
+            {
+                var path = Path.Combine(temp, "assembly.xml");
+                AssemblyXmlWriter.Write(path, plan);
+                var xml = XDocument.Load(path);
+                var element = xml.Descendants("node").Single(node => (string)node.Attribute("id") == table.Id);
+                Equal(station.Id, (string)element.Attribute("parent_id"));
+                var pose = element.Element("pose");
+                Near(1, (double)pose.Attribute("tx"));
+                Near(-2, (double)pose.Attribute("ty"));
+                Near(0.5, (double)pose.Attribute("tz"));
+                Near(Math.Sqrt(0.5), (double)pose.Attribute("qz"));
+                Near(Math.Sqrt(0.5), (double)pose.Attribute("qw"));
+                plan.Relations.Validate(xml, plan.AssemblyUuid, plan.AssemblyVersion);
+            }
+            finally { Directory.Delete(temp, true); }
+        }
+
         private static void BindingLabStructureKeepsSupportRelation()
         {
             var lab = Root();
@@ -983,6 +1053,8 @@ namespace SolidWorksAssetExporter.Core.Tests
             Equal(assetOnlyFrame.AssetId, exportedFrame.AssetId);
             Equal(assetOnlyFrame.Source.InstancePath, exportedFrame.Source.InstancePath);
             Equal(lab.InstancePath + "/workstation/mounting-group/structure-only/structural-frame", exportedFrame.Source.InstancePath);
+            assetOnly.ExportProject = true;
+            Throws<ValidationException>(() => ExportPlanValidator.Validate(assetOnly));
             Near(6, exportedFrame.Pose.Tx);
             Near(2, exportedFrame.Pose.Ty);
             Near(1, exportedFrame.Pose.Tz);

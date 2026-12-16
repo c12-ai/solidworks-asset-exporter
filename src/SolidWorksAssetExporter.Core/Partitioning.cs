@@ -99,7 +99,7 @@ namespace SolidWorksAssetExporter.Core
             {
                 var structures = new List<ExportNode>();
                 var labFromWorld = (root.Source.WorldTransform ?? Matrix4.Identity).InverseRigid();
-                MoveLabStructures(plan.Roots, labFromWorld, structures);
+                MoveLabStructures(plan.Roots, labFromWorld, structures, false);
                 foreach (var structure in structures.OrderBy(node => node.Source.InstancePath ?? node.Source.InstanceId, StringComparer.OrdinalIgnoreCase))
                     plan.Roots.Add(structure);
             }
@@ -108,12 +108,15 @@ namespace SolidWorksAssetExporter.Core
             return plan;
         }
 
-        private static void MoveLabStructures(IList<ExportNode> nodes, Matrix4 labFromWorld, ICollection<ExportNode> structures)
+        private static void MoveLabStructures(IList<ExportNode> nodes, Matrix4 labFromWorld,
+            ICollection<ExportNode> structures, bool directlyInWorkstation)
         {
             for (var index = nodes.Count - 1; index >= 0; index--)
             {
                 var node = nodes[index];
-                if (!string.IsNullOrEmpty(node.ParentId) && ExportPlanValidator.IsStructureAsset(node))
+                // A direct workstation member already has its CAD-local pose.
+                // Preserve that installation ancestry separately from its Lab asset class.
+                if (!directlyInWorkstation && !string.IsNullOrEmpty(node.ParentId) && ExportPlanValidator.IsStructureAsset(node))
                 {
                     node.ParentId = string.Empty;
                     node.Pose = Pose.FromTransform(labFromWorld.Multiply(node.Source.WorldTransform ?? Matrix4.Identity));
@@ -122,7 +125,7 @@ namespace SolidWorksAssetExporter.Core
                     continue;
                 }
                 if (node.Children.Count != 0)
-                    MoveLabStructures(node.Children, labFromWorld, structures);
+                    MoveLabStructures(node.Children, labFromWorld, structures, node.Kind == ExportNodeKind.Workstation);
                 if (node.Kind == ExportNodeKind.Group && node.Children.Count == 0)
                     nodes.RemoveAt(index);
             }
@@ -200,15 +203,16 @@ namespace SolidWorksAssetExporter.Core
         {
             if (plan == null) throw new ArgumentNullException("plan");
             var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var root in plan.Roots) ValidateNode(root, ids, plan.ExportProject);
+            foreach (var root in plan.Roots) ValidateNode(root, ids, plan.ExportProject, null);
         }
 
-        private static void ValidateNode(ExportNode node, ISet<string> ids, bool exportProject)
+        private static void ValidateNode(ExportNode node, ISet<string> ids, bool exportProject, ExportNode parent)
         {
             if (node == null) throw new ValidationException("导出树包含空节点。");
             if (!ids.Add(node.Id)) throw new ValidationException("导出树包含重复节点 ID: [" + node.Id + "]。");
-            if (exportProject && !string.IsNullOrEmpty(node.ParentId) && IsStructureAsset(node))
-                throw new ValidationException("Structure Asset 必须直接位于装配包根层。");
+            if (exportProject && !string.IsNullOrEmpty(node.ParentId) && IsStructureAsset(node)
+                && (parent == null || parent.Kind != ExportNodeKind.Workstation))
+                throw new ValidationException("Structure Asset 必须直接位于 Lab 或工位下。");
             if (node.Kind == ExportNodeKind.Group || node.Kind == ExportNodeKind.Workstation)
             {
                 var classificationSource = node.Source as ICadClassificationSource;
@@ -251,7 +255,7 @@ namespace SolidWorksAssetExporter.Core
             {
                 if (!string.Equals(child.ParentId, node.Id, StringComparison.OrdinalIgnoreCase))
                     throw new ValidationException("节点 parent_id 与树层级不一致。");
-                ValidateNode(child, ids, exportProject);
+                ValidateNode(child, ids, exportProject, node);
             }
         }
 
