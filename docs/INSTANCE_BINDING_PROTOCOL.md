@@ -53,7 +53,7 @@ Agent 通过 `asset_update_interfaces` 维护资产文件级接口。启用 `syn
 
 关系可按 `parent_node_id` 和 `placement.slot_key` 分组。共享槽位的多个候选具有相同的 `slot_key`，未共享槽位的关系各有独立的 `slot_key`。同组的 `placement.child_asset_uuid` 和 `placement.pose` 组成候选列表，`placement.pose` 已包含共享槽位基准和子级偏移。`parent_asset_uuid` 标识槽位所在的父资产。万象处理 1.3 时为分组赋予 `"001"` 等槽号。
 
-`relations[].pose` 为 `inverse(T_world_parent) * T_world_child`。使用 SW 顶层装配上下文的 Transform2，该 API 已包含嵌套祖先变换。XML 的 `parent_id` 和 `pose` 通常沿用 CAD 层级与相对位姿。所有 `class=structure` 资产在 XML 中直接归 Lab 层，以 Lab 为基准记录世界位姿，并保留完整实例名和原节点 ID。结构可作为承载父级，结构本身没有显式承载父级。原生 CAD 层级由 SOLIDWORKS 模型维护。 [IComponent2.Transform2](https://help.solidworks.com/2019/english/api/sldworksapi/SOLIDWORKS.Interop.sldworks~SOLIDWORKS.Interop.sldworks.IComponent2~Transform2.html)
+`relations[].pose` 为 `inverse(T_world_parent) * T_world_child`。使用 SW 顶层装配上下文的 Transform2，该 API 已包含嵌套祖先变换。XML 的 `parent_id` 和 `pose` 通常沿用 CAD 层级与相对位姿。`class=structure` 资产归 Lab 业务层。直接安装在工位下的结构在 XML 中将 `parent_id` 设为工位节点 ID，`pose` 相对该工位记录。其余结构（包括工位内普通分组下的结构）直接挂在 Lab 根层，`parent_id` 为空，`pose` 相对 Lab 记录。两种情况均保留完整实例名、原节点 ID 和世界位姿。结构可作为承载父级，结构本身没有显式承载父级。原生 CAD 层级由 SOLIDWORKS 模型维护。 [IComponent2.Transform2](https://help.solidworks.com/2019/english/api/sldworksapi/SOLIDWORKS.Interop.sldworks~SOLIDWORKS.Interop.sldworks.IComponent2~Transform2.html)
 
 ### 槽位的硬件定义
 
