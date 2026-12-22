@@ -36,7 +36,12 @@ namespace SolidWorksAssetExporter.AddIn
         public string ProjectFingerprint { get; internal set; }
         public string ProjectVersionMessage { get; internal set; }
         public string ProjectVersionError { get; internal set; }
-        public bool CanExport { get; internal set; }
+        private bool _canExport;
+        public bool CanExport
+        {
+            get { return _canExport && ValidationErrors.Count == 0; }
+            internal set { _canExport = value; }
+        }
         public IList<string> UnsupportedAssetRoots { get; private set; }
         public IList<string> ValidationErrors { get; private set; }
         public IList<ExportPlacementDiagnostic> PlacementDiagnostics { get; internal set; }
@@ -278,6 +283,7 @@ namespace SolidWorksAssetExporter.AddIn
                     }
                     var decision = AssetVersionPolicy.Evaluate(assetNode.GeometryUuid, current.Version,
                         current.Fingerprint, registry.Assets);
+                    CheckPublicationInterfaces(current, decision);
                     current.VersionDecision = decision;
                     if (decision.Kind == AssetVersionDecisionKind.UpgradeRequired)
                     {
@@ -293,7 +299,7 @@ namespace SolidWorksAssetExporter.AddIn
                             current.State = AssetManifestValidator.Inspect(
                                 AssetVersionDirectory(settings, assetNode.GeometryUuid, current.Version),
                                 assetNode.GeometryUuid, current.Version, current.Fingerprint, fileHashes.Sha256,
-                                current.CanHoldContents);
+                                current.CanHoldContents, current.Properties);
                         }
                         catch (ValidationException ex)
                         {
@@ -709,12 +715,14 @@ namespace SolidWorksAssetExporter.AddIn
                     if (!decision.CanExport)
                         throw new ValidationException("Wanxiang 注册表在预览后发生变化，Asset 版本不再有效，请重新预览：" +
                             IdentityService.AssetId(Guid.Parse(inspection.Uuid), inspection.Version));
+                    CheckPublicationInterfaces(inspection, decision);
                     inspection.VersionDecision = decision;
                     try
                     {
                         inspection.State = AssetManifestValidator.Inspect(
                             AssetVersionDirectory(settings, inspection.Uuid, inspection.Version), inspection.Uuid,
-                            inspection.Version, inspection.Fingerprint, fileHashes.Sha256, inspection.CanHoldContents);
+                            inspection.Version, inspection.Fingerprint, fileHashes.Sha256, inspection.CanHoldContents,
+                            inspection.Properties);
                         inspection.RequiresLocalPackageRebuild = false;
                         inspection.LocalPackageError = null;
                     }
@@ -798,6 +806,19 @@ namespace SolidWorksAssetExporter.AddIn
                     AddValidationError(result, "源文件快照失败 [" + path + "]：" + ex.Message);
                 }
             }
+        }
+
+        internal static void CheckPublicationInterfaces(AssetInspection inspection, AssetVersionDecision decision)
+        {
+            if (!PropertyRules.MissingMechanicalConnection(inspection.Properties)) return;
+            // Legacy data may only be reused with a matching registered fingerprint.
+            if (decision.Kind == AssetVersionDecisionKind.ContentAlreadyRegisteredAtDifferentVersion) return;
+            if (decision.Kind == AssetVersionDecisionKind.ReuseCurrentVersion)
+            {
+                inspection.ReuseRemotePackage = true;
+                return;
+            }
+            PropertyRules.RequireMechanicalConnection(inspection.Properties, inspection.SourcePath);
         }
 
         private static void AddValidationError(AnalysisResult result, string message)
@@ -1008,6 +1029,15 @@ namespace SolidWorksAssetExporter.AddIn
             };
         }
 
+        internal IDisposable TrackStlPreview(IEnumerable<string> paths)
+        {
+            // Temporary STL export can mark loaded subassemblies within the asset as changed.
+            var assemblies = paths.Where(path => string.Equals(Path.GetExtension(path), ".SLDASM", StringComparison.OrdinalIgnoreCase))
+                .Select(path => _app.GetOpenDocumentByName(path) as ModelDoc2)
+                .Where(doc => doc != null && !doc.Visible).ToArray();
+            return _mutationTracker.BeginMutation(assemblies);
+        }
+
         private bool RegisteredGeometryMatches(ExporterSettings settings, AssetInspection inspection,
             AssetRegistration registered)
         {
@@ -1042,6 +1072,7 @@ namespace SolidWorksAssetExporter.AddIn
                         !string.Equals(FileHash.Sha256(remoteStl), stl.Sha256, StringComparison.OrdinalIgnoreCase))
                         throw new ValidationException("已注册 Asset 几何文件无法通过清单校验：" + inspection.Node.Name);
                     var currentStl = Path.Combine(temporary, "current.stl");
+                    using (TrackStlPreview(inspection.ModelFiles))
                     using (new SwExportPreferenceScope(_app))
                         _geometry.ExportStl(inspection.Node, currentStl);
                     var geometryMatches = string.Equals(StlGeometryFingerprint.Compute(remoteStl),
@@ -1141,7 +1172,7 @@ namespace SolidWorksAssetExporter.AddIn
                 }
                 if (AssetManifestValidator.Inspect(transaction.StagingDirectory, inspection.Uuid,
                     inspection.Version, inspection.Fingerprint, FileHash.Sha256,
-                    inspection.CanHoldContents) != ExistingAssetState.Reusable)
+                    inspection.CanHoldContents, inspection.Properties) != ExistingAssetState.Reusable)
                     throw new ValidationException("Wanxiang 已注册 Asset 包校验未通过：" + registered.AssetId);
                 if (inspection.RequiresLocalPackageRebuild)
                 {
@@ -1182,6 +1213,7 @@ namespace SolidWorksAssetExporter.AddIn
                     completion.AssetDirectories.Add(destination);
                     completion.ReusedAssets++; reportReused.Add(assetId); continue;
                 }
+                PropertyRules.RequireMechanicalConnection(inspection.Properties, inspection.SourcePath);
                 using (var transaction = new DirectoryTransaction(destination))
                 {
                     Checkpoint(progress, cancellationRequested, "Asset " +
@@ -1410,6 +1442,12 @@ namespace SolidWorksAssetExporter.AddIn
 
         private static string DescribeVersionDecision(AssetInspection inspection, string packageError)
         {
+            if (inspection.VersionDecision.Kind == AssetVersionDecisionKind.ReuseCurrentVersion &&
+                PropertyRules.MissingMechanicalConnection(inspection.Properties))
+                return inspection.State == ExistingAssetState.Reusable
+                    ? "[历史资产缺少自身安装接口，复用已注册版本]"
+                    : "[历史资产缺少自身安装接口，恢复已注册原包" +
+                        (string.IsNullOrWhiteSpace(packageError) ? "" : "，备份冲突包：" + packageError) + "]";
             if (!string.IsNullOrWhiteSpace(packageError))
                 return inspection.ReuseRemotePackage
                     ? "[实际几何未变：已注册 v" + inspection.Version.ToString(CultureInfo.InvariantCulture) +

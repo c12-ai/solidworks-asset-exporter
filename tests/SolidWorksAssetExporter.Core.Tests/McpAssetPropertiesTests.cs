@@ -15,6 +15,8 @@ namespace SolidWorksAssetExporter.Core.Tests
             Run("MCP inventories and classifies an unclassified source once for all its occurrences", McpClassifyNewAsset);
             Run("MCP classification rejects incomplete, protected and stale property plans", McpRejectAssetPropertyPlans);
             Run("MCP preserves bound asset endpoints and allows explicit non-asset geometry", McpProtectBoundClassification);
+            Run("MCP protects moved source bindings from interface changes and reclassification across configurations", McpProtectMovedBindings);
+            Run("MCP requires installation interfaces on newly classified and explicitly edited mechanical assets", McpMechanicalInterfacePlans);
             Run("MCP saves paired clamp definitions on an asset source and lists the exact keys", McpSavesClampAssetDefinition);
             Run("MCP gates asset slot type by file capacity while retaining independent engagement", McpSlotTypeUsesFileCapacity);
             Run("MCP lists and saves an optional contents capability on all same-source occurrences", McpCanContain);
@@ -393,6 +395,61 @@ namespace SolidWorksAssetExporter.Core.Tests
             source[PropertyRules.CanContain] = "maybe";
             True(PropertyRules.ValidateAssetConnectionProperties(source).Single().Contains(PropertyRules.CanContain));
             Throws<ValidationException>(() => ExportCoordinator.PublishedAssetProperties(source, null));
+        }
+
+        private static void McpProtectMovedBindings()
+        {
+            using (var fixture = new McpPlanFixture())
+            {
+                var record = MovedBinding(fixture);
+                fixture.Child.Properties[PropertyRules.PartName] = "试管";
+                fixture.Child.Properties[PropertyRules.DesignPurpose] = "保存样本";
+                foreach (var config in new[] { 1, 2 })
+                {
+                    fixture.Assembly.Config.Id = config;
+                    fixture.Assembly.Config.Name = config == 1 ? "A" : "B";
+                    var fields = new Dictionary<string, object> { { PropertyRules.ConnectionInterface, "不兼容卡口" } };
+                    var request = AssetPropertyRequest(fixture, fields);
+                    request["instance"] = "Tube-2";
+                    True(fixture.Rejection("asset_properties_plan", request).Contains(record.Id));
+                    fields.Clear();
+                    fields[PropertyRules.IsAsset] = false;
+                    True(fixture.Rejection("asset_properties_plan", request).Contains(record.Id));
+                    Equal(config, fixture.Assembly.Config.Id);
+                }
+                Equal(0, fixture.Child.SaveCount);
+                Equal(0, fixture.RegistryReads);
+            }
+        }
+
+        private static void McpMechanicalInterfacePlans()
+        {
+            using (var fixture = new McpPlanFixture())
+            {
+                fixture.Child.Properties.Clear();
+                var fields = NewAssetProperties();
+                fields[PropertyRules.AcceptsInterfaces] = "样本盖";
+                var request = AssetPropertyRequest(fixture, fields);
+                True(fixture.Rejection("asset_properties_plan", request).Contains(PropertyRules.MechanicalConnectionIssue));
+                fixture.Child.Properties[PropertyRules.IsAsset] = "1";
+                fixture.Child.Properties[PropertyRules.AssetClass] = "robot";
+                fixture.Child.Properties[PropertyRules.AcceptsInterfaces] = "样本盖";
+                True(fixture.Rejection("asset_properties_plan", request).Contains(PropertyRules.MechanicalConnectionIssue));
+
+                fixture.Child.Properties[PropertyRules.AssetClass] = "movable";
+                var issues = (object[])fixture.Call("asset_properties_plan", request)["interface_issues"];
+                True(issues.Contains(PropertyRules.MechanicalConnectionIssue));
+                fields[PropertyRules.AcceptsInterfaces] = "密封盖";
+                True(fixture.Rejection("asset_properties_plan", request).Contains(PropertyRules.MechanicalConnectionIssue));
+                fields[PropertyRules.ConnectionInterface] = "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA";
+                var planned = McpProtocol.Object(fixture.Call("asset_properties_plan", request)["changes"]);
+                Equal(fields[PropertyRules.ConnectionInterface], planned[PropertyRules.ConnectionInterface]);
+                fixture.Child.Properties[PropertyRules.ConnectionInterface] = "底座";
+                fields[PropertyRules.ConnectionInterface] = "";
+                True(fixture.Rejection("asset_properties_plan", request).Contains(PropertyRules.MechanicalConnectionIssue));
+                Equal(0, fixture.Child.SaveCount);
+                Equal(0, fixture.RegistryReads);
+            }
         }
 
         private static void McpProtectBoundClassification()

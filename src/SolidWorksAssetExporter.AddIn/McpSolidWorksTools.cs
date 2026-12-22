@@ -226,7 +226,7 @@ namespace SolidWorksAssetExporter.AddIn
             var existing = new HashSet<string>(records.Select(record => record.Id), StringComparer.Ordinal);
             var added = proposed.Where(record => !existing.Contains(record.Id)).ToList();
             var parent = operation.Resolve(endpoints.Item1);
-            var requiredSlots = session.RequiredSlotCapacity(endpoints.Item1.SourcePath, proposed);
+            var requiredSlots = session.RequiredSlotCapacity(parent.Source.Model, proposed, operation.Resolve);
             var occupiedSlots = SwInstanceBindings.CountBoundSlots(proposed.Where(record => operation.Resolve(record.Parent).Id == parent.Id));
             var requestedCapacity = (int?)McpProtocol.Value(args, "slots_num");
             var capacity = requestedCapacity ?? PropertyRules.ReadSlotCapacity(parent.Properties);
@@ -345,6 +345,11 @@ namespace SolidWorksAssetExporter.AddIn
             }
             var currentVersion = asset.Snapshot.Version;
             var edits = InterfaceEditRules.Changes(asset.Snapshot, connection, names, slots, currentVersion, true);
+            if (!robot && InterfaceEditRules.ChangesInterfaces(edits))
+            {
+                session = session ?? SwInstanceBindings.ForDocument(doc);
+                asset.ValidateBindings(session, new SwBindingEndpoints(_app, session, _coordinator.MutationTracker).Resolve, edits);
+            }
             if (edits.Count != 0 && !robot)
             {
                 var stamp = doc.GetUpdateStamp();
@@ -356,6 +361,8 @@ namespace SolidWorksAssetExporter.AddIn
                 var next = InterfaceEditRules.NextVersionIfPublished(registry.Assets,
                     IdentityService.AssetUuid(source.Model).ToString("D"), currentVersion);
                 if (next.HasValue) edits = InterfaceEditRules.Changes(asset.Snapshot, connection, names, slots, next.Value, false);
+                if (session != null && InterfaceEditRules.ChangesInterfaces(edits))
+                    asset.ValidateBindings(session, new SwBindingEndpoints(_app, session, _coordinator.MutationTracker).Resolve, edits);
             }
             RequireContext(doc, args);
             asset.Save(edits);

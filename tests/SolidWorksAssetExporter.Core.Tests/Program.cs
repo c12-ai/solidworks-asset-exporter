@@ -47,6 +47,10 @@ namespace SolidWorksAssetExporter.Core.Tests
             Run("Required Asset properties report every blank field", RequiredAssetPropertiesReportEveryBlankField);
             Run("Wanxiang publishable classes use the current protocol values", WanxiangPublishableClassContract);
             Run("Quick changer connection properties are validated together", QuickChangerConnectionPropertiesAreValidatedTogether);
+            Run("Validation errors always block export and version preparation", BlockingPreviewErrors);
+            Run("Mechanical receivers require a mounting interface independent of role or slot count", MechanicalReceiverProperties);
+            Run("Registered receivers without mounting interfaces are reuse-only", LegacyReceiverReuse);
+            Run("UUID interface names remain unmodified in published properties", UuidInterfacePublication);
             Run("Connection roles are derived from class and is flags", ConnectionRolesAreDerived);
             Run("UUIDv5 matches RFC vector", Uuid5KnownVector);
             Run("Asset identity uses creation time and file name only", AssetIdentityUsesCreationTimeAndFileName);
@@ -118,6 +122,7 @@ namespace SolidWorksAssetExporter.Core.Tests
             Run("SOLIDWORKS mismatched loaded component uses its source document", MismatchedLoadedComponentUsesSourceDocument);
             Run("SOLIDWORKS virtual component is resolved in context and never closed", VirtualComponentIsResolvedInContext);
             Run("SOLIDWORKS plug-in dirty flag is ignored until a user change", PluginDirtyFlagIsIgnoredUntilUserChange);
+            Run("STL comparison isolates hidden assembly changes and preserves user edits", StlPreviewScope);
             Run("SOLIDWORKS full metadata reads file-level properties only", FullMetadataReadsFilePropertiesOnly);
             Run("SOLIDWORKS operation closes only newly exposed model window", DocumentScopeClosesNewWindow);
             Run("SOLIDWORKS operation preserves user-open model window", DocumentScopePreservesOpenWindow);
@@ -372,6 +377,26 @@ namespace SolidWorksAssetExporter.Core.Tests
                 True(File.Exists(path));
             }
             finally { Directory.Delete(temp, true); }
+        }
+
+        private static void StlPreviewScope()
+        {
+            var root = new FakeSwDocument("root.SLDASM", @"C:\cad\root.SLDASM", true);
+            var component = new FakeSwDocument("rail.SLDASM", @"C:\cad\rail.SLDASM", true);
+            var app = new FakeSldWorks(root, component);
+            var coordinator = new ExportCoordinator(app);
+            var paths = new[] { component.GetPathName() };
+            var tracker = coordinator.MutationTracker;
+            component.Visible = false;
+            using (coordinator.TrackStlPreview(paths)) { component.SaveFlag = true; component.UpdateStamp++; }
+            True(!tracker.IsDirty(component, false, paths[0]));
+            component.UpdateStamp++;
+            using (coordinator.TrackStlPreview(paths)) { component.UpdateStamp++; }
+            True(tracker.IsDirty(component, false, paths[0]));
+            component.SaveFlag = false;
+            component.Visible = true;
+            using (coordinator.TrackStlPreview(paths)) { component.SaveFlag = true; component.UpdateStamp++; }
+            True(tracker.IsDirty(component, false, paths[0]));
         }
 
         private static void PluginDirtyFlagIsIgnoredUntilUserChange()
@@ -821,6 +846,67 @@ namespace SolidWorksAssetExporter.Core.Tests
                 .Any(value => value.Contains("station")));
         }
 
+        private static void BlockingPreviewErrors()
+        {
+            var result = new AnalysisResult { SuggestedProjectVersion = 3 };
+            True(result.CanExport);
+            result.ValidationErrors.Add("Unresolved assembly reference");
+            True(!result.CanExport);
+            True(!SwManagedVersions.CanPrepare(result));
+        }
+
+        private static void MechanicalReceiverProperties()
+        {
+            var properties = new Dictionary<string, string> {
+                { PropertyRules.AssetClass, "station" }, { PropertyRules.SlotsNum, "0" },
+                { PropertyRules.AcceptsInterfaces, "溶液;样本" } };
+            PropertyRules.RequireMechanicalConnection(properties, "fixture");
+            properties[PropertyRules.AcceptsInterfaces] = "试剂;any";
+            foreach (var connection in new[] { null, "  ", "内容物.样本" })
+            {
+                properties[PropertyRules.ConnectionInterface] = connection;
+                Throws<ValidationException>(() => PropertyRules.RequireMechanicalConnection(properties, "fixture"));
+            }
+            properties[PropertyRules.ConnectionInterface] = "支承面";
+            PropertyRules.RequireMechanicalConnection(properties, "fixture");
+            properties.Remove(PropertyRules.ConnectionInterface);
+            properties.Remove(PropertyRules.AcceptsInterfaces);
+            properties[PropertyRules.LegacyAcceptsInterface] = "法兰";
+            True(PropertyRules.MissingMechanicalConnection(properties));
+            properties[PropertyRules.AssetClass] = "robot";
+            True(!PropertyRules.MissingMechanicalConnection(properties));
+        }
+
+        private static void LegacyReceiverReuse()
+        {
+            var uuid = Guid.NewGuid().ToString("D");
+            var registry = new[] { new AssetRegistration { Uuid = uuid, Version = 2, ContentFingerprint = "known" } };
+            var inspection = new AssetInspection { SourcePath = "fixture", Properties =
+                new Dictionary<string, string> { { PropertyRules.AcceptsInterfaces, "fixture" } } };
+            foreach (var version in new[] { 2, 3 })
+                Throws<ValidationException>(() => ExportCoordinator.CheckPublicationInterfaces(inspection,
+                    AssetVersionPolicy.Evaluate(uuid, version, "changed", registry)));
+            Throws<ValidationException>(() => ExportCoordinator.CheckPublicationInterfaces(inspection,
+                AssetVersionPolicy.Evaluate(uuid, 2, "known", new AssetRegistration[0])));
+            var other = AssetVersionPolicy.Evaluate(uuid, 1, "known", registry);
+            ExportCoordinator.CheckPublicationInterfaces(inspection, other);
+            True(!other.CanExport && !inspection.ReuseRemotePackage);
+            ExportCoordinator.CheckPublicationInterfaces(inspection, AssetVersionPolicy.Evaluate(uuid, 2, "known", registry));
+            True(inspection.ReuseRemotePackage);
+        }
+
+        private static void UuidInterfacePublication()
+        {
+            var name = Guid.NewGuid().ToString("D").ToUpperInvariant();
+            var accepts = name + ";any;法兰";
+            var values = new Dictionary<string, string> { { PropertyRules.ConnectionInterface, name },
+                { PropertyRules.AcceptsInterfaces, accepts } };
+            var properties = ExportCoordinator.PublishedAssetProperties(values, "fixture");
+            PropertyRules.RequireMechanicalConnection(properties, "fixture");
+            Equal(name, properties[PropertyRules.ConnectionInterface]);
+            Equal(accepts, properties[PropertyRules.AcceptsInterfaces]);
+        }
+
         private static void ConnectionRolesAreDerived()
         {
             var properties = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
@@ -1035,6 +1121,9 @@ namespace SolidWorksAssetExporter.Core.Tests
                 };
                 JsonFile.Write(Path.Combine(versionDir, "asset_" + uuid + "_v1.json"), manifest);
                 Equal(ExistingAssetState.Reusable, AssetManifestValidator.Inspect(versionDir, uuid, 1, "fingerprint"));
+                var expected = new Dictionary<string, string> { { PropertyRules.ConnectionInterface, "mount" } };
+                Throws<ValidationException>(() => AssetManifestValidator.Inspect(versionDir, uuid, 1,
+                    "fingerprint", FileHash.Sha256, null, expected));
                 Throws<ValidationException>(() => AssetManifestValidator.Inspect(versionDir, uuid, 1, "changed"));
                 File.AppendAllText(model, "tampered");
                 Throws<ValidationException>(() => AssetManifestValidator.Inspect(versionDir, uuid, 1, "fingerprint"));

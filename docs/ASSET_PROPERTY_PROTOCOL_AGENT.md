@@ -78,7 +78,7 @@ Agent 生成新数据时必须使用 `1` 或 `0`。
 
 `class` 是单值主分类；`is_tool`、`is_fixture`、`is_quick_changer` 等是可组合角色。禁止使用旧值 `moveable`。
 
-`class` 独立于接口属性。凡是声明机械 `accepts_interfaces` 的资产，都须有经核实的 `connection_interface`。固定工位按实际安装面、定位基准或紧固方式定义向上接口。缺少证据时记录具体缺项，保留已核实的机械接收接口。显式承载关系另按业务用途判断。
+普通资产声明机械 `accepts_interfaces` 时须同时具备 `connection_interface`。固定工位的自身接口依据安装面、定位基准或紧固方式确定。接口证据不足时保留已核实的接收接口并报告缺项。Robot 沿用外部引用协议。UUID 格式的已有接口名称按原值匹配。
 
 资产描述只登记硬件的用途、规格、容量和机械接口。容纳能力通过 CAD 属性 `can_hold_contents` 表达。维护已有资产时清除描述和机械接口中的内容物词条，保留瓶盖、工具等实体机械接口。导出 manifest 的 `can_hold_contents` 位于顶层，类型为 JSON 布尔值。
 

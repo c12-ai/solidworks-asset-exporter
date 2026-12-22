@@ -66,6 +66,24 @@ namespace SolidWorksAssetExporter.Core
             return IsContentsInterface(name) ? string.Empty : name;
         }
 
+        public const string MechanicalConnectionIssue =
+            "接受机械接口的资产缺少自身安装接口 [connection_interface]。";
+
+        public static bool MissingMechanicalConnection(IDictionary<string, string> properties)
+        {
+            return !IsRobotClass(properties) &&
+                MechanicalConnectionInterface(ReadTrimmed(properties, ConnectionInterface)).Length == 0 &&
+                (MechanicalInterfaceNames(ReadTrimmed(properties, AcceptsInterfaces)).Count != 0 ||
+                 MechanicalInterfaceNames(ReadTrimmed(properties, LegacyAcceptsInterface)).Count != 0);
+        }
+
+        public static void RequireMechanicalConnection(IDictionary<string, string> properties, string source)
+        {
+            if (MissingMechanicalConnection(properties))
+                throw new ValidationException((string.IsNullOrWhiteSpace(source) ? "" : "资产 [" + source + "] ") +
+                    MechanicalConnectionIssue);
+        }
+
         public static int? ReadSlotCapacity(IDictionary<string, string> properties)
         {
             int capacity;

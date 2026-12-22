@@ -16,12 +16,29 @@ namespace SolidWorksAssetExporter.Core.Tests
         private static InterfacePropertySnapshot InterfaceSnapshot()
         {
             var result = new InterfacePropertySnapshot();
-            foreach (var p in new Dictionary<string, string> { { "class", "movable" }, { "is_fixture", "1" }, { "connection_interface", "" }, { "accepts_interfaces", "old" }, { "asset_version", "1" } })
+            foreach (var p in new Dictionary<string, string> { { "class", "movable" }, { "is_fixture", "1" }, { "connection_interface", "rack.base" }, { "accepts_interfaces", "old" }, { "asset_version", "1" } })
             { result.Raw[p.Key] = p.Value; result.Values[p.Key] = p.Value; result.Types[p.Key] = 30; }
             return result;
         }
         private static void RunInterfaceEditingTests()
         {
+            Run("Mechanical accept lists require the source connection on interface edits", delegate {
+                var snapshot = InterfaceSnapshot();
+                Throws<ValidationException>(() => InterfaceEditRules.Changes(snapshot, "", null, null, 1, true));
+                snapshot.Values[PropertyRules.ConnectionInterface] = "";
+                snapshot.Values[PropertyRules.AcceptsInterfaces] = "";
+                Throws<ValidationException>(() => InterfaceEditRules.Changes(snapshot, null, new[] { "A" }, null, 1, true));
+                snapshot.Values[PropertyRules.AcceptsInterfaces] = "A";
+                Equal(0, InterfaceEditRules.Changes(snapshot, null, new[] { "A" }, null, 1, true).Count);
+                Equal("3", InterfaceEditRules.Changes(snapshot, null, null, 3, 1, true)[PropertyRules.SlotsNum]);
+            });
+            Run("Mechanical interface edits preserve UUIDs, any and literal names", delegate {
+                var snapshot = InterfaceSnapshot();
+                const string uuid = "01234567-aaaa-4bbb-8765-0123456789ab";
+                var edits = InterfaceEditRules.Changes(snapshot, uuid, new[] { "any", uuid, "试管-D20" }, null, 1, true);
+                Equal(uuid, edits[PropertyRules.ConnectionInterface]);
+                Equal("any;" + uuid + ";试管-D20", edits[PropertyRules.AcceptsInterfaces]);
+            });
             Run("Interface suggestions preserve existing capability and deduplicate 200 children", delegate {
                 var result = InterfaceEditRules.Suggest("old;other", Enumerable.Repeat("tip-A", 200));
                 Equal("old;other;tip-A", string.Join(";", result)); Equal("old;other", string.Join(";", InterfaceEditRules.Suggest("old;other", new string[0])));
@@ -29,25 +46,25 @@ namespace SolidWorksAssetExporter.Core.Tests
                 Throws<ValidationException>(() => InterfaceEditRules.Suggest("old", new[] { "two;values" }));
             });
             Run("Interface editing requires version bump except explicit unpublished sources", delegate {
-                var s = InterfaceSnapshot(); Throws<ValidationException>(() => InterfaceEditRules.Changes(s, "", new[] { "old", "tip" }, 1, false));
-                var changed = InterfaceEditRules.Changes(s, "", new[] { "old", "tip" }, 2, false); Equal("2", changed["asset_version"]);
-                True(!InterfaceEditRules.Changes(s, "", new[] { "old", "tip" }, 1, true).ContainsKey("asset_version"));
-                Throws<ValidationException>(() => InterfaceEditRules.Changes(s, "", new[] { "tip" }, 0, true));
-                Equal(0, InterfaceEditRules.Changes(s, "", new[] { "old" }, 1, false).Count);
+                var s = InterfaceSnapshot(); Throws<ValidationException>(() => InterfaceEditRules.Changes(s, "rack.base", new[] { "old", "tip" }, 1, false));
+                var changed = InterfaceEditRules.Changes(s, "rack.base", new[] { "old", "tip" }, 2, false); Equal("2", changed["asset_version"]);
+                True(!InterfaceEditRules.Changes(s, "rack.base", new[] { "old", "tip" }, 1, true).ContainsKey("asset_version"));
+                Throws<ValidationException>(() => InterfaceEditRules.Changes(s, "rack.base", new[] { "tip" }, 0, true));
+                Equal(0, InterfaceEditRules.Changes(s, "rack.base", new[] { "old" }, 1, false).Count);
             });
             Run("Version-only edits save without rewriting interface properties", delegate {
                 var target = new InterfaceTargetFake();
                 target.State.Raw[PropertyRules.AcceptsInterfaces] = " old ";
                 target.State.Values[PropertyRules.AcceptsInterfaces] = " old ";
                 var before = target.Read();
-                var increase = InterfaceEditRules.Changes(before, "", new[] { "old" }, 3, false);
+                var increase = InterfaceEditRules.Changes(before, "rack.base", new[] { "old" }, 3, false);
                 Equal(1, increase.Count);
                 InterfacePropertyWriter.Apply(target, before, increase);
                 Equal(3, target.State.Version);
                 Equal(" old ", target.State.Raw[PropertyRules.AcceptsInterfaces]);
                 var raised = target.Read();
-                Throws<ValidationException>(() => InterfaceEditRules.Changes(raised, "", new[] { "old" }, 2, false));
-                var correction = InterfaceEditRules.Changes(raised, "", new[] { "old" }, 2, true);
+                Throws<ValidationException>(() => InterfaceEditRules.Changes(raised, "rack.base", new[] { "old" }, 2, false));
+                var correction = InterfaceEditRules.Changes(raised, "rack.base", new[] { "old" }, 2, true);
                 InterfacePropertyWriter.Apply(target, raised, correction);
                 Equal(2, target.State.Version);
                 Equal(2, target.Saves);
@@ -66,17 +83,17 @@ namespace SolidWorksAssetExporter.Core.Tests
                 Equal("", InterfaceEditRules.Changes(s, "", new string[0], 2, false)[PropertyRules.AcceptsInterfaces]);
                 var tool = InterfaceSnapshot(); tool.Values[PropertyRules.IsTool] = "1";
                 Throws<ValidationException>(() => InterfaceEditRules.Changes(tool, "", new[] { "new" }, 2, false));
-                s.Linked.Add("accepts_interfaces"); Throws<ValidationException>(() => InterfaceEditRules.Changes(s, "", new[] { "tip" }, 2, false));
+                s.Linked.Add("accepts_interfaces"); Throws<ValidationException>(() => InterfaceEditRules.Changes(s, "rack.base", new[] { "tip" }, 2, false));
                 Throws<ValidationException>(() => InterfaceEditRules.Changes(InterfaceSnapshot(), "x;y", new[] { "old" }, 2, false));
             });
             Run("Interface transaction rejects read-only dirty and stale targets before writing", delegate {
-                var expected = InterfaceSnapshot(); var changes = InterfaceEditRules.Changes(expected, "", new[] { "new" }, 2, false);
+                var expected = InterfaceSnapshot(); var changes = InterfaceEditRules.Changes(expected, "rack.base", new[] { "new" }, 2, false);
                 var t = new InterfaceTargetFake { ReadOnly = true }; Throws<ValidationException>(() => InterfacePropertyWriter.Apply(t, expected, changes)); Equal(0, t.Writes);
                 t.ReadOnly = false; t.Dirty = true; Throws<ValidationException>(() => InterfacePropertyWriter.Apply(t, expected, changes)); Equal(0, t.Writes);
                 t.Dirty = false; t.State.Raw["class"] = "station"; Throws<ValidationException>(() => InterfacePropertyWriter.Apply(t, expected, changes)); Equal(0, t.Writes);
             });
             Run("Interface transaction saves once and rolls back partial failure", delegate {
-                var s = InterfaceSnapshot(); var changes = InterfaceEditRules.Changes(s, "", new[] { "new" }, 2, false);
+                var s = InterfaceSnapshot(); var changes = InterfaceEditRules.Changes(s, "rack.base", new[] { "new" }, 2, false);
                 var good = new InterfaceTargetFake(); InterfacePropertyWriter.Apply(good, s, changes); Equal(1, good.Saves); Equal("new", good.State.Get("accepts_interfaces"));
                 var fail = new InterfaceTargetFake { FailSave = true }; Throws<ValidationException>(() => InterfacePropertyWriter.Apply(fail, s, changes));
                 Equal("old", fail.State.Get("accepts_interfaces")); Equal("1", fail.State.Get("asset_version")); True(fail.Dirty);
@@ -92,15 +109,15 @@ namespace SolidWorksAssetExporter.Core.Tests
             Run("Managed slot capacity is saved with the asset version and preserved when omitted", delegate {
                 var target = new InterfaceTargetFake();
                 var before = target.Read();
-                Throws<ValidationException>(() => InterfaceEditRules.Changes(before, "", new[] { "old" }, -1, 2, false));
-                var changes = InterfaceEditRules.Changes(before, "", new[] { "old" }, 24, 2, false);
+                Throws<ValidationException>(() => InterfaceEditRules.Changes(before, "rack.base", new[] { "old" }, -1, 2, false));
+                var changes = InterfaceEditRules.Changes(before, "rack.base", new[] { "old" }, 24, 2, false);
                 InterfacePropertyWriter.Apply(target, before, changes);
                 Equal("24", target.State.Get(PropertyRules.SlotsNum));
                 Equal(2, target.State.Version);
                 Equal(1, target.Saves);
-                True(!InterfaceEditRules.Changes(target.Read(), "", new[] { "old", "tip" }, 3, false)
+                True(!InterfaceEditRules.Changes(target.Read(), "rack.base", new[] { "old", "tip" }, 3, false)
                     .ContainsKey(PropertyRules.SlotsNum));
-                Equal(0, InterfaceEditRules.Changes(target.Read(), "", new[] { "old" }, 24, 2, true).Count);
+                Equal(0, InterfaceEditRules.Changes(target.Read(), "rack.base", new[] { "old" }, 24, 2, true).Count);
             });
             Run("Plugin slot definition saves both legacy defaults and preserves ordinary asset properties", delegate {
                 var target = new InterfaceTargetFake();
@@ -136,7 +153,7 @@ namespace SolidWorksAssetExporter.Core.Tests
                 Equal("tight", changes[PropertyRules.AssetEngagement]);
                 snapshot.Linked.Add(PropertyRules.AssetEngagement);
                 Throws<ValidationException>(() => InterfaceEditRules.Changes(snapshot, null, null, 1, "thread", "tight", 1, true));
-                True(!InterfaceEditRules.Changes(snapshot, "", new[] { "old", "tip" }, 1, true)
+                True(!InterfaceEditRules.Changes(snapshot, "rack.base", new[] { "old", "tip" }, 1, true)
                     .ContainsKey(PropertyRules.SlotType));
             });
             Run("Plugin saves standalone asset engagement and clears the old slot type on explicit zero capacity", delegate {

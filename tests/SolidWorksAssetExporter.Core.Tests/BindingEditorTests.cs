@@ -13,6 +13,8 @@ namespace SolidWorksAssetExporter.Core.Tests
     {
         private static void RunBindingEditorTests()
         {
+            Run("Moved bindings verify occurrence ancestry, saved source identity and replacement detection", BindingMovedSource);
+            Run("Moved and newly captured parents share slot counts per occurrence and configuration", BindingMovedCapacity);
             Run("Picking nested geometry finds the nearest bound instance and its direct relations", delegate
             {
                 var parentA = new BindingEndpoint { Context = "1/4" };
@@ -144,6 +146,90 @@ namespace SolidWorksAssetExporter.Core.Tests
                 True(BindingEditorState.SameSiblingAsset(a, b)); b.Context = "1/9/4"; True(!BindingEditorState.SameSiblingAsset(a, b));
                 b.Context = "1/2/4"; b.SourcePath = "C:/other.sldprt"; True(!BindingEditorState.SameSiblingAsset(a, b));
             });
+        }
+
+        private static InstanceBinding MovedBinding(McpPlanFixture fixture)
+        {
+            fixture.Child.Properties[PropertyRules.ConnectionInterface] = "试管-D20";
+            fixture.Parent.Properties[PropertyRules.ConnectionInterface] = "底座";
+            fixture.Parent.Properties[PropertyRules.AcceptsInterfaces] = "试管-D20";
+            var operation = new SwBindingEndpoints(new SldWorks { ActiveDoc = fixture.Assembly }, fixture.Session);
+            var components = ((object[])fixture.Assembly.GetComponents(false)).Cast<Component2>().ToArray();
+            var parent = operation.Capture(operation.FindSelectedAsset(components[0]));
+            var child = operation.Capture(operation.FindSelectedAsset(components[1]));
+            parent.SourcePath = @"D:\previous\rack.SLDPRT";
+            child.SourcePath = @"D:\previous\tube.SLDPRT";
+            var record = new InstanceBinding { Parent = parent, Child = child };
+            fixture.Session.Commit(new List<InstanceBinding> { record });
+            fixture.Session.Save(true);
+            return record;
+        }
+
+        private static void BindingMovedSource()
+        {
+            using (var fixture = new McpPlanFixture())
+            {
+                var endpoint = MovedBinding(fixture).Child;
+                var app = new SldWorks { ActiveDoc = fixture.Assembly };
+                var operation = new SwBindingEndpoints(app, fixture.Session);
+                var node = operation.Resolve(endpoint);
+                Equal(fixture.Child.GetPathName(), node.Source.Model.FullPath);
+                Equal(node.Id, operation.ResolveVisualization(endpoint).Id);
+                Equal(2, operation.Siblings(endpoint).Count());
+                var plan = new AssemblyExportPlan();
+                plan.Roots.Add(node);
+                Equal(node.Id, fixture.Session.Resolve(endpoint, plan).Id);
+                Equal(@"D:\previous\tube.SLDPRT", endpoint.SourcePath);
+                True(!fixture.Session.Pending && !fixture.Assembly.GetSaveFlag());
+
+                var model = node.Source.Model;
+                model.IsSaved = false;
+                Throws<ValidationException>(() => SwInstanceBindings.ValidateResolvedSource(endpoint, model));
+                model.IsSaved = true;
+                var context = endpoint.Context;
+                endpoint.Context = "other/" + context;
+                Throws<ValidationException>(() => fixture.Session.Resolve(endpoint, plan));
+                endpoint.Context = context;
+                var reference = endpoint.Reference;
+                endpoint.Reference = Convert.ToBase64String(BitConverter.GetBytes(999));
+                Throws<ValidationException>(() => operation.ResolveVisualization(endpoint));
+                endpoint.Reference = reference;
+                fixture.Child.CreationTime = "2025-01-01T10:00:00";
+                Throws<ValidationException>(() => new SwBindingEndpoints(app, fixture.Session).Resolve(endpoint));
+                endpoint.SourcePath = fixture.Child.GetPathName();
+                Throws<ValidationException>(() => new SwBindingEndpoints(app, fixture.Session).ResolveVisualization(endpoint));
+            }
+        }
+
+        private static void BindingMovedCapacity()
+        {
+            using (var fixture = new McpPlanFixture())
+            {
+                var original = MovedBinding(fixture);
+                var request = fixture.Request();
+                request.Remove("slots_num");
+                request.Remove("connection_interface");
+                request["children"] = new object[] { "Tube-2" };
+                request["reuse_slot_from_binding_id"] = original.Id;
+                Equal(1, fixture.Call("binding_plan", request)["required_slots"]);
+                request.Remove("reuse_slot_from_binding_id");
+                var result = fixture.Call("binding_add", request);
+                Equal(2, result["required_slots"]);
+                Equal(2, result["occupied_slots"]);
+                Equal(@"D:\previous\rack.SLDPRT", original.Parent.SourcePath);
+
+                var app = new SldWorks { ActiveDoc = fixture.Assembly };
+                var model = new SwBindingEndpoints(app, fixture.Session).Resolve(original.Parent).Source.Model;
+                fixture.Assembly.Config.Id = 2;
+                fixture.Assembly.Config.Name = "B";
+                var required = fixture.Session.RequiredSlotCapacity(model, fixture.Session.Current.Relations,
+                    endpoint => { throw new Exception("Inactive configuration was resolved."); });
+                Equal(2, required);
+                Equal(2, fixture.Assembly.Config.Id);
+                original.Parent.SourceIdentity = "";
+                Throws<ValidationException>(() => fixture.Session.RequiredSlotCapacity(model, fixture.Session.Current.Relations,
+                    endpoint => { throw new Exception("Inactive configuration was resolved."); }));
+            }
         }
 
         private static void BindingTargetedSelection()

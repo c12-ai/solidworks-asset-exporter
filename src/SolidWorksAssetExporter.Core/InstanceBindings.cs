@@ -429,7 +429,15 @@ namespace SolidWorksAssetExporter.Core
         }
 
         private static Tuple<string, string, string, string> BindingInstanceKey(BindingEndpoint endpoint)
-        { return Tuple.Create(endpoint.Context, endpoint.Reference, endpoint.SourceIdentity, endpoint.SourcePath); }
+        {
+            // The same captured occurrence can have records from both sides of a directory move.
+            // This grouping key does not resolve or replace a persistent reference.
+            var path = endpoint.SourcePath;
+            if (!string.IsNullOrWhiteSpace(endpoint.Context) && !string.IsNullOrWhiteSpace(endpoint.Reference) &&
+                !string.IsNullOrWhiteSpace(endpoint.SourceIdentity) && !string.IsNullOrWhiteSpace(path))
+                path = System.IO.Path.GetFileName(path).ToUpperInvariant();
+            return Tuple.Create(endpoint.Context, endpoint.Reference, endpoint.SourceIdentity, path);
+        }
 
         public static List<InstanceBinding> BindDuplicate(IEnumerable<InstanceBinding> existing, BindingEndpoint parent,
             BindingEndpoint original, BindingEndpoint duplicate, Func<BindingEndpoint, ExportNode> resolve, string reuseSlotFromBindingId = null)

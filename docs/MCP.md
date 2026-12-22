@@ -59,13 +59,15 @@ tool_timeout_sec = 1800
 
 先用 `component_list` 盘点资产和未分类的零部件。现有 Asset 装配体是遍历边界。清单通过 `classification` 区分 `asset`、`workstation`、`non_asset`、`unclassified` 和无法读取的 `unavailable`。结合项目中独立部署、抓取、使用或维护的边界来判断 `is_asset`，然后按实际用途填写 `class` 和业务角色。新增 Asset 时提供 `零件名` 和 `设计目的`。资产边界变更后重新盘点。
 
-`asset_properties_plan` 接收装配上下文、`instance`、`source_path` 和 `properties` 对象。用原参数加返回的 `plan_token` 调用 `asset_properties_apply`。字段按源文件保存，同源实例共享。接口缺项会出现在 `interface_issues`，后续需按设计依据补齐。已有绑定端点和跨配置影响会在预检中检查。属性示例和分类口径见上面的 Agent 技能。
+`asset_properties_plan` 接收装配上下文、`instance`、`source_path` 和 `properties` 对象。用原参数加返回的 `plan_token` 调用 `asset_properties_apply`。字段按源文件保存，同源实例共享。新建普通资产或修改机械接口时，缺少自身安装接口的接收方会被阻断。未改接口的历史缺项可在 `interface_issues` 中查看。已有绑定端点和跨配置影响会在预检中检查。属性示例和分类口径见上面的 Agent 技能。
 
 可填写字段包括 `is_asset`、`class`、`零件名`、`设计目的`、`设计原理`、`升版说明`、`is_workstation`、`workstation_name`、`is_tool`、`is_fixture`、`is_quick_changer`、`quick_changer_side`、`is_quick_changer_rack`、`is_adjustable`、`can_hold_contents`、`slot_type`、`engagement`、`has_QRcode`、`QR_num`、`QR_size`、`QR_spacing`、`connection_interface`、`accepts_interfaces` 和 `slots_num`。在 `properties` 对象中，多值接受接口使用分号分隔。布尔字段可传 JSON 布尔值、`0`/`1` 或相应字符串。`asset_list` 以布尔值返回 `can_hold_contents`。普通资产版本由插件维护，Robot 可指定已发布的外部引用版本。
 
 资产描述只填写硬件用途、规格、容量与接口。维护已有资产时用 `asset_properties_plan` 清理描述中的内容物词条，容纳能力用布尔值 `can_hold_contents` 表达。凡声明机械 `accepts_interfaces` 的资产，都要核实其自身的 `connection_interface`，包括按安装基准定义的固定工位接口。已有真实的子级机械接口应保留。
 
 `binding_evidence` 的每项包含 `asset` 和 `evidence`。配合列出当前可读取的双端资产实例和 SOLIDWORKS 配合类型代码，部分轻量化或嵌套组件可能缺少配合证据。结合图纸、接口表和实际安装用途判断业务关系。参见 [SOLIDWORKS GetMates API](https://help.solidworks.com/2019/English/api/sldworksapi/SolidWorks.Interop.sldworks~SolidWorks.Interop.sldworks.IComponent2~GetMates.html)。
+
+绑定计划向父资产追加机械接口前检查父资产自身的安装接口。`binding_plan.connection_interface` 只用于已确认的子级接口。父资产缺项时，应先按设计依据通过 `asset_update_interfaces` 提交自身安装接口。接口写入检查同源实例的已有关系，未保存的绑定变化、修改会破坏有效关系或其他配置存在无法复核的关联时，保存中止。
 
 `binding_plan` 接收装配上下文、`parent` 和 `children`。子资产缺接口时可传入已确认的 `connection_interface`，插件将子接口追加到父级的兼容列表。计划返回源文件声明或显式传入的设计容量 `slots_num`、当前父实例已绑定槽数 `occupied_slots`、同源实例观察到的最大绑定槽数 `required_slots`、文件级变更、关系预检和令牌。已独立确认设计容量时可传 `slots_num`。用同一组参数加令牌调用 `binding_apply`。插件在写入前重新校验，在适用时查询发布版本。多文件写入发生中断时，工具会报告已保存的源文件。重新读取当前状态并生成新计划后可以继续。
 
@@ -88,6 +90,8 @@ tool_timeout_sec = 1800
 导出工具使用插件保存的 Asset 库目录、装配包目录和 Wanxiang 凭据。初次使用时在导出窗口保存这些设置。默认根据已保存设置决定是否导出装配包，也可用 `export_project` 覆盖。装配包版本根据配置的本地装配包目录和内容指纹维护，普通资产版本以 Wanxiang 注册表为准。
 
 ## Wanxiang 发布与 239 预检
+
+本地导出和发布分别返回结果。`validation_errors` 中存在阻断项时 `can_export=false`。关闭上传仍可能查询注册表和保存 CAD 版本。`exported=true` 只表明本地导出完成。装配包上传需要同时核对 `upload.AssemblyPreflight`、`upload.AssemblyPreflightError` 和 `upload.RemoteProjectDirectory`。解析受理另查 `AssemblyParseJobId` 和 `AssemblyParseError`。
 
 `asset_export_preview` 检查本地 CAD 和导出条件。`asset_export` 上传装配包时先发布或复用对象，再强制执行上传前预检。仅 `pass` 后发送装配包，其他结论保留已发布对象。自动提交解析选项仅控制上传成功后的 `/events`。 [发布与通知说明](../README.md#装配包上传后自动提交解析)
 
