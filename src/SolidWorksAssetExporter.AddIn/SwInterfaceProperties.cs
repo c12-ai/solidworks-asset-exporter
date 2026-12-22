@@ -42,6 +42,77 @@ namespace SolidWorksAssetExporter.AddIn
         public void Save()
         { int e = 0, w = 0; if (!_doc.Save3(1, ref e, ref w) || e != 0 || _doc.GetSaveFlag()) throw new ValidationException("SW 保存失败，错误码 " + e + "，警告码 " + w); }
     }
+    // A file-level edit reaches all occurrences, including those outside the current selection.
+    internal static class InterfaceBindingGuard
+    {
+        private static readonly string[] ConnectionFields = {
+            PropertyRules.ConnectionInterface, PropertyRules.AcceptsInterfaces, PropertyRules.LegacyAcceptsInterface,
+            PropertyRules.IsAsset, PropertyRules.AssetClass, PropertyRules.IsTool, PropertyRules.IsFixture,
+            PropertyRules.IsQuickChanger, PropertyRules.QuickChangerSide, PropertyRules.IsQuickChangerRack
+        };
+
+        internal static void Validate(SwInstanceBindings session, Func<BindingEndpoint, ExportNode> resolve,
+            ModelDescriptor model, IDictionary<string, string> proposed, IDictionary<string, string> original = null)
+        {
+            // Unsaved deletions would omit relationships still present in the assembly on disk.
+            session.RequireSaved();
+            var activeId = session.Current.ConfigurationId;
+            var issues = new List<string>();
+            foreach (var config in session.StoredConfigurations)
+            {
+                var active = config.ConfigurationId == activeId;
+                foreach (var record in config.Relations)
+                {
+                    ExportNode parent = null, child = null;
+                    try
+                    {
+                        var editParent = active ? SwInstanceBindings.MatchesActiveSource(record.Parent, model, resolve)
+                            : SwInstanceBindings.MatchesStoredSource(record.Parent, model);
+                        var editChild = active ? SwInstanceBindings.MatchesActiveSource(record.Child, model, resolve)
+                            : SwInstanceBindings.MatchesStoredSource(record.Child, model);
+                        if (!editParent && !editChild) continue;
+                        if (!active)
+                            throw new ValidationException("其他配置也使用此源文件，无法在当前配置核实修改后的接口兼容性。");
+                        parent = resolve(record.Parent);
+                        child = resolve(record.Child);
+                        // An existing invalid connection can be repaired incrementally.
+                        try { InstanceBindingRules.ValidateConnection(parent, child); }
+                        catch (ValidationException) { continue; }
+                        InstanceBindingRules.ValidateConnection(editParent ? Project(parent, proposed) : parent,
+                            editChild ? Project(child, proposed) : child);
+                    }
+                    catch (ValidationException ex)
+                    {
+                        issues.Add("配置 [" + config.ConfigurationName + "] 关系 [" + record.Id + "] 父组件 [" +
+                            PathOf(parent, record.Parent) + "] → 子组件 [" + PathOf(child, record.Child) + "]，" + ex.Message);
+                    }
+                }
+            }
+            if (issues.Count == 0) return;
+            var before = original ?? model.FileProperties;
+            var changes = ConnectionFields.Where(key => Value(before, key) != Value(proposed, key))
+                .Select(key => key + " [" + Value(before, key) + "] → [" + Value(proposed, key) + "]");
+            throw new ValidationException("源文件 [" + model.FullPath + "] 的修改影响已有承载关系，未保存。\n" +
+                string.Join("，", changes) + "\n" + string.Join("\n", issues));
+        }
+
+        private static string PathOf(ExportNode node, BindingEndpoint endpoint)
+        {
+            return node != null && node.Source != null ? node.Source.InstancePath : endpoint.DisplayPath ?? endpoint.DisplayName;
+        }
+
+        private static string Value(IDictionary<string, string> properties, string key)
+        {
+            string value;
+            return properties.TryGetValue(key, out value) ? value : "";
+        }
+
+        private static ExportNode Project(ExportNode node, IDictionary<string, string> properties)
+        {
+            return new ExportNode { Id = node.Id, Name = node.Name, Source = node.Source, Kind = node.Kind, Properties = properties };
+        }
+    }
+
     internal sealed class InterfaceAsset
     {
         private readonly SwCadNode _source;
@@ -84,6 +155,15 @@ namespace SolidWorksAssetExporter.AddIn
             SourceSnapshot.ValidateUnchanged();
             using (var lease = _source.OpenDocument())
                 ValidateTarget(ReadTarget(lease.Document), changes);
+        }
+
+        internal void ValidateBindings(SwInstanceBindings session, Func<BindingEndpoint, ExportNode> resolve,
+            IDictionary<string, string> changes)
+        {
+            if (!InterfaceEditRules.ChangesInterfaces(changes)) return;
+            var proposed = new Dictionary<string, string>(Snapshot.Values, StringComparer.OrdinalIgnoreCase);
+            foreach (var change in changes) proposed[change.Key] = change.Value;
+            InterfaceBindingGuard.Validate(session, resolve, _source.ClassificationModel, proposed, Snapshot.Values);
         }
 
         private void ValidateTarget(SwInterfacePropertyTarget target, IDictionary<string, string> changes)

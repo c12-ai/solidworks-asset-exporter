@@ -193,12 +193,22 @@ namespace SolidWorksAssetExporter.AddIn
 
             var changes = desired.Where(pair => asset.Snapshot.Get(pair.Key) != pair.Value)
                 .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.OrdinalIgnoreCase);
+            // Automatic cleanup only removes names that are already excluded from mechanical matching.
+            var explicitChanges = changes.Keys.Where(key => !cleanup.ContainsKey(key)).ToArray();
+            if (isAsset)
+            {
+                var changesInterface = explicitChanges.Contains(PropertyRules.ConnectionInterface) ||
+                    explicitChanges.Contains(PropertyRules.AcceptsInterfaces);
+                if (changesInterface || !wasAsset || (!isRobot && PropertyRules.IsRobotClass(asset.Snapshot.Values)))
+                    PropertyRules.RequireMechanicalConnection(proposed, asset.Path);
+                else if (PropertyRules.MissingMechanicalConnection(proposed) &&
+                    !interfaceIssues.Contains(PropertyRules.MechanicalConnectionIssue))
+                    interfaceIssues.Add(PropertyRules.MechanicalConnectionIssue);
+            }
             var occurrences = SourceOccurrences(doc, entry);
             if (changes.Count > 0)
             {
-                // Contents names already have no mechanical meaning to the binding resolver.
-                var explicitChanges = changes.Keys.Where(key => !cleanup.ContainsKey(key));
-                GuardAssetPropertyBindings(session, occurrences, asset.Path, proposed, explicitChanges, wasAsset, isAsset,
+                GuardAssetPropertyBindings(session, occurrences, model, proposed, explicitChanges, wasAsset, isAsset,
                     isRobot, model.DocumentKind);
                 if (isAsset && !isRobot)
                     foreach (var edit in InterfaceEditRules.VersionChanges(asset.Snapshot, asset.Snapshot.Version)) changes[edit.Key] = edit.Value;
@@ -225,61 +235,46 @@ namespace SolidWorksAssetExporter.AddIn
             };
         }
 
-        private void GuardAssetPropertyBindings(SwInstanceBindings session, string[] occurrences, string sourcePath,
+        private void GuardAssetPropertyBindings(SwInstanceBindings session, string[] occurrences, ModelDescriptor model,
             IDictionary<string, string> proposed, IEnumerable<string> explicitChanges,
             bool wasAsset, bool isAsset, bool isRobot, DocumentKind kind)
         {
             var active = session.Current;
             var becomesBoundary = !wasAsset && isAsset && kind == DocumentKind.Assembly;
-            var sourceName = System.IO.Path.GetFileNameWithoutExtension(sourcePath);
+            var sourceName = System.IO.Path.GetFileNameWithoutExtension(model.FullPath);
             var affectsConnection = explicitChanges.Any(key => key == PropertyRules.IsAsset || key == PropertyRules.AssetClass ||
                 key == PropertyRules.IsTool || key == PropertyRules.IsFixture || key == PropertyRules.IsQuickChanger ||
                 key == PropertyRules.QuickChangerSide || key == PropertyRules.IsQuickChangerRack ||
                 key == PropertyRules.ConnectionInterface || key == PropertyRules.AcceptsInterfaces);
-            foreach (var configuration in session.StoredConfigurations)
-                foreach (var record in configuration.Relations)
-                {
-                    foreach (var endpoint in new[] { record.Parent, record.Child })
-                    {
-                        var sameSource = string.Equals(endpoint.SourcePath, sourcePath, StringComparison.OrdinalIgnoreCase);
-                        var display = endpoint.DisplayName ?? "";
-                        var containsEndpoint = becomesBoundary && (occurrences.Any(occurrence =>
-                            occurrence.Length == 0 || display.StartsWith(occurrence + "/", StringComparison.Ordinal)) ||
-                            configuration.ConfigurationId != active.ConfigurationId && CadAncestors(display)
-                                .Any(segment => segment.StartsWith(sourceName + "-", StringComparison.OrdinalIgnoreCase)));
-                        if (sameSource && (!isAsset || isRobot) || containsEndpoint)
-                            throw new ValidationException("分类会使已有承载端点失效，请先处理配置 [" + configuration.ConfigurationName +
-                                "] 的关系 [" + record.Id + "]。");
-                        if (sameSource && affectsConnection && configuration.ConfigurationId != active.ConfigurationId)
-                            throw new ValidationException("配置 [" + configuration.ConfigurationName + "] 也使用此源文件的承载属性，请先核对该配置。");
-                    }
-                }
-            if (!affectsConnection) return;
-            var affected = active.Relations.Where(record => string.Equals(record.Parent.SourcePath, sourcePath, StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(record.Child.SourcePath, sourcePath, StringComparison.OrdinalIgnoreCase)).ToList();
-            if (affected.Count == 0) return;
+            var removesEndpoint = !isAsset || isRobot;
+            if (!affectsConnection && !removesEndpoint && !becomesBoundary) return;
             var operation = new SwBindingEndpoints(_app, session, _coordinator.MutationTracker);
-            foreach (var relation in affected)
+            if (removesEndpoint || becomesBoundary)
             {
-                var parent = operation.Resolve(relation.Parent);
-                var child = operation.Resolve(relation.Child);
-                try { InstanceBindingRules.ValidateConnection(parent, child); }
-                catch (ValidationException) { continue; }
-                InstanceBindingRules.ValidateConnection(WithAssetProperties(parent, sourcePath, proposed),
-                    WithAssetProperties(child, sourcePath, proposed));
+                foreach (var configuration in session.StoredConfigurations)
+                foreach (var record in configuration.Relations)
+                foreach (var endpoint in new[] { record.Parent, record.Child })
+                {
+                    var display = endpoint.DisplayName ?? "";
+                    var containsEndpoint = becomesBoundary && (occurrences.Any(occurrence =>
+                        occurrence.Length == 0 || display.StartsWith(occurrence + "/", StringComparison.Ordinal)) ||
+                        configuration.ConfigurationId != active.ConfigurationId && CadAncestors(display)
+                            .Any(segment => segment.StartsWith(sourceName + "-", StringComparison.OrdinalIgnoreCase)));
+                    var removesBinding = removesEndpoint && (configuration.ConfigurationId == active.ConfigurationId
+                        ? SwInstanceBindings.MatchesActiveSource(endpoint, model, operation.Resolve)
+                        : SwInstanceBindings.MatchesStoredSource(endpoint, model));
+                    if (containsEndpoint || removesBinding)
+                        throw new ValidationException("分类会使已有承载端点失效，请先处理配置 [" + configuration.ConfigurationName +
+                            "] 的关系 [" + record.Id + "]。");
+                }
             }
+            if (affectsConnection) InterfaceBindingGuard.Validate(session, operation.Resolve, model, proposed);
         }
 
         private static IEnumerable<string> CadAncestors(string occurrence)
         {
             var slash = occurrence.LastIndexOf('/');
             return slash < 0 ? Enumerable.Empty<string>() : occurrence.Substring(0, slash).Split('/');
-        }
-
-        private static ExportNode WithAssetProperties(ExportNode node, string sourcePath, IDictionary<string, string> proposed)
-        {
-            if (!string.Equals(((SwCadNode)node.Source).SourcePath, sourcePath, StringComparison.OrdinalIgnoreCase)) return node;
-            return new ExportNode { Id = node.Id, Name = node.Name, Source = node.Source, Kind = node.Kind, Properties = proposed };
         }
 
         private async Task<object> ApplyAssetProperties(ModelDoc2 doc, IDictionary<string, object> args)
@@ -296,6 +291,11 @@ namespace SolidWorksAssetExporter.AddIn
                 RequireContext(doc, args);
                 if (doc.GetUpdateStamp() != stamp || IsDirty(doc) || session.Revision != plan.BindingRevision)
                     throw new ValidationException("查询发布版本期间装配已改变，请重新生成属性计划。");
+                // The other endpoints can change without an update to the assembly document.
+                var refreshed = PrepareAssetProperties(doc, args);
+                if (!string.Equals(plan.Token, refreshed.Token, StringComparison.Ordinal))
+                    throw new ValidationException("查询发布版本期间属性计划已改变，请重新调用 asset_properties_plan。");
+                plan = refreshed;
                 var next = InterfaceEditRules.NextVersionIfPublished(registry.Assets, plan.ManagedUuid, plan.Asset.Snapshot.Version);
                 if (next.HasValue)
                     foreach (var edit in InterfaceEditRules.VersionChanges(plan.Asset.Snapshot, next.Value)) plan.Changes[edit.Key] = edit.Value;

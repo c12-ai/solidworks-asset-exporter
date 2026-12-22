@@ -18,6 +18,8 @@ namespace SolidWorksAssetExporter.Core.Tests
         {
             RunBindingEditorTests();
             Run("Binding AT-04 repeated asset occurrences remain distinct", BindingRepeatedInstances);
+            Run("Mixed migration paths keep multi-parent diagnostics and write guards aligned", BindingMixedMigrationPaths);
+            Run("Interface validation rejects an unsaved change at the other endpoint", BindingUnsavedInterfaceCounterpart);
             Run("Binding AT-06 apply is idempotent and unbind is specific", BindingIdempotence);
             Run("Duplicate stored bindings merge on read and after instance resolution", BindingDuplicateRecords);
             Run("Binding AT-07 invalid batch is atomic and replacement is explicit", BindingAtomicConflict);
@@ -90,6 +92,49 @@ namespace SolidWorksAssetExporter.Core.Tests
             { Records.Add(new InstanceBinding { Parent = E(parent), Child = E(child) }); }
             public AssemblyRelations Export() { return Plan.Relations = InstanceBindingRules.Resolve(Records, Resolve, Plan); }
         }
+        private static void BindingMixedMigrationPaths()
+        {
+            var f = new BindingFixture();
+            f.AddLegacy("A", "T1");
+            f.AddLegacy("B", "T1");
+            var first = f.Records[0];
+            var second = f.Records[1];
+            first.Child.SourceIdentity = second.Child.SourceIdentity = "same source";
+            first.Child.SourcePath = @"D:\old\tube.SLDPRT";
+            second.Child.SourcePath = @"E:\new\Tube.SLDPRT";
+            True(InstanceBindingRules.MultipleParentBindingIds(f.Records).SetEquals(new[] { first.Id, second.Id }));
+            Throws<ValidationException>(() => InstanceBindingRules.RejectNewMultipleParents(new[] { first }, f.Records));
+            InstanceBindingRules.RejectNewMultipleParents(f.Records, f.Records);
+            second.Child.SourceIdentity = "different source";
+            Equal(0, InstanceBindingRules.MultipleParentBindingIds(f.Records).Count);
+            second.Child.SourceIdentity = first.Child.SourceIdentity;
+            second.Child.Reference = "different occurrence";
+            Equal(0, InstanceBindingRules.MultipleParentBindingIds(f.Records).Count);
+            second.Child.Reference = first.Child.Reference;
+            second.Child.Context = "other parent assembly/T1";
+            Equal(0, InstanceBindingRules.MultipleParentBindingIds(f.Records).Count);
+        }
+
+        private static void BindingUnsavedInterfaceCounterpart()
+        {
+            using (var fixture = new McpPlanFixture())
+            {
+                fixture.BindTubes();
+                var app = new SldWorks { ActiveDoc = fixture.Assembly };
+                var picker = new SwBindingEndpoints(app, fixture.Session);
+                var parent = picker.Resolve(fixture.Session.Current.Relations.First().Parent);
+                var asset = new InterfaceAsset((SwCadNode)parent.Source);
+                asset.Reload();
+                var changes = InterfaceEditRules.Changes(asset.Snapshot, null, new[] { "试管-D18" }, null, 1, true);
+                fixture.Child.Properties[PropertyRules.ConnectionInterface] = "试管-D18";
+                fixture.Child.SaveFlag = true;
+                var current = new SwBindingEndpoints(app, fixture.Session, new SwPluginMutationTracker(app));
+                Throws<ValidationException>(() => asset.ValidateBindings(fixture.Session, current.Resolve, changes));
+                Equal(0, fixture.Parent.SaveCount);
+                Equal("Other;试管-D20", fixture.Parent.Properties[PropertyRules.AcceptsInterfaces]);
+            }
+        }
+
         private static void BindingRepeatedInstances()
         {
             var f = new BindingFixture(); f.Apply("A", false, "T1", "T2", "T3", "T1");

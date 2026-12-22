@@ -1030,7 +1030,7 @@ namespace SolidWorksAssetExporter.AddIn
                     AssetUuid = IdentityService.AssetUuid(source.ClassificationModel).ToString("D"),
                     DisplayName = AssetName(first.Endpoint),
                     InstanceCount = occurrences.Count,
-                    MaximumBoundSlots = _session.RequiredSlotCapacity(asset.Path, records),
+                    MaximumBoundSlots = _session.RequiredSlotCapacity(source.ClassificationModel, records, operation.ResolveVisualization),
                     Endpoint = first.Endpoint,
                     Children = children.GroupBy(child => child.Context, StringComparer.Ordinal).Select(child => child.First()).ToList()
                 });
@@ -1039,12 +1039,16 @@ namespace SolidWorksAssetExporter.AddIn
             var updateStamp = _document.GetUpdateStamp();
             var suggestionSource = Endpoints();
             using (var editor = new InterfacePropertiesDialog(items,
-                item =>
+                (item, changes) =>
                 {
                     EnsureContext();
                     if (_document.GetUpdateStamp() != updateStamp)
                         throw new ValidationException("总装配已变化，请重新打开接口编辑窗口。");
-                    Endpoints().ResolveVisualization(item.Endpoint);
+                    // A draft interface on another document cannot establish compatibility for a saved edit.
+                    var current = changes != null && InterfaceEditRules.ChangesInterfaces(changes)
+                        ? new SwBindingEndpoints(_app, _session, new SwPluginMutationTracker(_app)) : Endpoints();
+                    current.ResolveVisualization(item.Endpoint);
+                    if (changes != null) item.Asset.ValidateBindings(_session, current.Resolve, changes);
                 },
                 endpoint =>
                 {

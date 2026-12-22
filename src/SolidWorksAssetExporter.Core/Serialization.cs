@@ -193,6 +193,14 @@ namespace SolidWorksAssetExporter.Core
         public static ExistingAssetState Inspect(string assetVersionDirectory, string expectedUuid, int expectedVersion,
             string currentContentFingerprint, Func<string, string> hashFile, bool? expectedCanHoldContents)
         {
+            return Inspect(assetVersionDirectory, expectedUuid, expectedVersion, currentContentFingerprint,
+                hashFile, expectedCanHoldContents, null);
+        }
+
+        public static ExistingAssetState Inspect(string assetVersionDirectory, string expectedUuid, int expectedVersion,
+            string currentContentFingerprint, Func<string, string> hashFile, bool? expectedCanHoldContents,
+            IDictionary<string, string> expectedProperties)
+        {
             if (hashFile == null) throw new ArgumentNullException("hashFile");
             var manifestPath = Path.Combine(assetVersionDirectory,
                 "asset_" + expectedUuid + "_v" + expectedVersion.ToString(CultureInfo.InvariantCulture) + ".json");
@@ -211,6 +219,17 @@ namespace SolidWorksAssetExporter.Core
             }
             if (!string.Equals(manifest.ContentFingerprint, currentContentFingerprint, StringComparison.OrdinalIgnoreCase))
                 throw new ValidationException("Asset ID 已存在但当前模型内容不同；请提升 asset_version。");
+            if (expectedProperties != null)
+            {
+                foreach (var key in new[] { PropertyRules.ConnectionInterface, PropertyRules.AcceptsInterfaces, PropertyRules.LegacyAcceptsInterface })
+                {
+                    string expected, actual = null;
+                    expectedProperties.TryGetValue(key, out expected);
+                    if (manifest.Properties != null) manifest.Properties.TryGetValue(key, out actual);
+                    if (PropertyRules.CanonicalPublishedValue(key, expected) != PropertyRules.CanonicalPublishedValue(key, actual))
+                        throw new ValidationException("Asset 清单的机械接口与预览不符：[" + key + "]。");
+                }
+            }
             var assetPaths = new HashSet<string>((manifest.Files ?? new List<ManifestFile>()).Select(value => (value.Path ?? string.Empty).Replace('\\', '/')),
                 StringComparer.OrdinalIgnoreCase);
             var robot = PropertyRules.IsRobotClass(manifest.Properties);

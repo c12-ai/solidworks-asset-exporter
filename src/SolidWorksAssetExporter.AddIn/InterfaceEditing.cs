@@ -22,6 +22,10 @@ namespace SolidWorksAssetExporter.AddIn
         public static readonly string[] Fields = { PropertyRules.ConnectionInterface, PropertyRules.AcceptsInterfaces,
             PropertyRules.SlotsNum, PropertyRules.SlotType, PropertyRules.AssetEngagement,
             PropertyRules.AssetVersion, PropertyRules.AssemblyVersion };
+        internal static bool ChangesInterfaces(IDictionary<string, string> changes)
+        {
+            return changes.ContainsKey(PropertyRules.ConnectionInterface) || changes.ContainsKey(PropertyRules.AcceptsInterfaces);
+        }
         public static List<string> Split(string value)
         { return (value ?? "").Split(';', '；').Select(s => s.Trim()).Where(s => s.Length > 0).Distinct(StringComparer.Ordinal).ToList(); }
         public static string Name(string value)
@@ -134,6 +138,7 @@ namespace SolidWorksAssetExporter.AddIn
             {
                 var proposed = new Dictionary<string, string>(snapshot.Values, StringComparer.OrdinalIgnoreCase);
                 foreach (var change in result) proposed[change.Key] = change.Value;
+                if (ChangesInterfaces(result)) PropertyRules.RequireMechanicalConnection(proposed, snapshot.Get(PropertyRules.PartName));
                 var issues = PropertyRules.ValidateAssetConnectionProperties(proposed);
                 if (issues.Count > 0) throw new ValidationException(string.Join("\n", issues));
             }

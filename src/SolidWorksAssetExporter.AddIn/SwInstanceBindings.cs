@@ -70,15 +70,50 @@ namespace SolidWorksAssetExporter.AddIn
             get { EnsureReadable(); return _data.Configurations.AsReadOnly(); }
         }
 
-        internal int RequiredSlotCapacity(string sourcePath, IEnumerable<InstanceBinding> activeRelations)
+        internal int RequiredSlotCapacity(ModelDescriptor model, IEnumerable<InstanceBinding> activeRelations,
+            Func<BindingEndpoint, ExportNode> resolve)
         {
             var activeId = Current.ConfigurationId;
-            return StoredConfigurations.Where(config => config.ConfigurationId != activeId).Select(config => config.Relations.AsEnumerable())
-                .Concat(new[] { activeRelations }).SelectMany(records => records
-                    .Where(record => string.Equals(record.Parent.SourcePath, sourcePath, StringComparison.OrdinalIgnoreCase))
-                    .GroupBy(record => StoredEndpointKey(record.Parent))
-                    .Select(CountBoundSlots))
-                .DefaultIfEmpty().Max();
+            var active = activeRelations.Where(record => MatchesActiveSource(record.Parent, model, resolve))
+                .GroupBy(record => resolve(record.Parent).Id, StringComparer.Ordinal).Select(CountBoundSlots);
+            // An inactive configuration supplies stored evidence only. Each occurrence has its own capacity.
+            var inactive = StoredConfigurations.Where(config => config.ConfigurationId != activeId)
+                .SelectMany(config => config.Relations.Where(record => MatchesStoredSource(record.Parent, model))
+                    .GroupBy(record => Tuple.Create(record.Parent.Context, record.Parent.Reference))
+                    .Select(CountBoundSlots));
+            return active.Concat(inactive).DefaultIfEmpty().Max();
+        }
+
+        private static bool CouldUseSource(BindingEndpoint endpoint, ModelDescriptor model)
+        {
+            if (endpoint == null || string.IsNullOrWhiteSpace(endpoint.SourcePath) ||
+                model == null || string.IsNullOrWhiteSpace(model.FullPath) || string.IsNullOrWhiteSpace(model.FileName))
+                throw new ValidationException("承载端点或当前源文件路径不完整，无法核实已有关系，请检查引用。");
+            return string.Equals(endpoint.SourcePath, model.FullPath, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(Path.GetFileName(endpoint.SourcePath), model.FileName, StringComparison.OrdinalIgnoreCase) ||
+                endpoint.SourceIdentity == IdentityService.AssetIdentitySeed(model);
+        }
+
+        internal static bool MatchesActiveSource(BindingEndpoint endpoint, ModelDescriptor model,
+            Func<BindingEndpoint, ExportNode> resolve)
+        {
+            if (!CouldUseSource(endpoint, model)) return false;
+            // The resolver verifies the persistent reference, ancestor IDs and source identity.
+            var source = (SwCadNode)resolve(endpoint).Source;
+            return string.Equals(source.SourcePath, model.FullPath, StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static bool MatchesStoredSource(BindingEndpoint endpoint, ModelDescriptor model)
+        {
+            if (!CouldUseSource(endpoint, model)) return false;
+            // A candidate protects the source during edits. It cannot restore an occurrence in another configuration.
+            if (string.IsNullOrWhiteSpace(endpoint.Context) || string.IsNullOrWhiteSpace(endpoint.Reference) ||
+                !model.IsSaved || string.IsNullOrWhiteSpace(model.InternalCreationTime) ||
+                endpoint.SourceIdentity != IdentityService.AssetIdentitySeed(model) ||
+                !string.Equals(Path.GetFileName(endpoint.SourcePath), model.FileName, StringComparison.OrdinalIgnoreCase))
+                throw new ValidationException("无法核实其他配置中的承载端点 [" + endpoint.DisplayPath +
+                    "] 是否仍使用当前源文件，请先检查该配置的引用。");
+            return true;
         }
 
         internal static int CountBoundSlots(IEnumerable<InstanceBinding> records)
@@ -186,12 +221,15 @@ namespace SolidWorksAssetExporter.AddIn
             var current = Current;
             var stamp = _document.GetUpdateStamp();
             stage = "读取端点和源配置";
-            var sourceComponent = ResolveComponent(original);
-            var childSource = RequireDuplicateSource(sourceComponent, original.SourcePath);
-            var parentSource = RequireDuplicateSource(ResolveComponent(parent), parent.SourcePath);
             var operation = new SwBindingEndpoints(app, this);
             var sourceNode = operation.Resolve(original);
             var parentNode = operation.Resolve(parent);
+            // The duplicate plan uses current paths without changing the saved binding endpoints.
+            original = Capture(sourceNode);
+            parent = Capture(parentNode);
+            var sourceComponent = ResolveComponent(original);
+            var childSource = RequireDuplicateSource(sourceComponent, original.SourcePath);
+            var parentSource = RequireDuplicateSource(ResolveComponent(parent), parent.SourcePath);
             var sourceConfiguration = sourceComponent.ReferencedConfiguration;
             if (string.IsNullOrWhiteSpace(sourceConfiguration))
                 throw new ValidationException("无法确定将复制的实例所引用的源配置。");
@@ -218,7 +256,7 @@ namespace SolidWorksAssetExporter.AddIn
                 Assembly = ExportSourceFileSnapshot.Capture(_document.GetPathName(), FileHash.Sha256),
                 ParentSource = parentSource, ChildSource = childSource, Before = current.Relations.ToList(),
                 ReplacedId = current.Relations.Any(record => record.Id == proposedId) ? proposedId : null, ReuseSlotId = reuseSlotId,
-                Capacity = capacity, RequiredSlots = RequiredSlotCapacity(parent.SourcePath, proposed),
+                Capacity = capacity, RequiredSlots = RequiredSlotCapacity(parentNode.Source.Model, proposed, operation.Resolve),
                 OccupiedSlots = CountBoundSlots(proposed.Where(record => operation.Resolve(record.Parent).Id == parentNode.Id)),
                 OtherConfigurations = otherConfigurations,
                 Poses = CaptureDuplicatePoses(sourceComponent)
@@ -271,7 +309,7 @@ namespace SolidWorksAssetExporter.AddIn
                 if (cloneNode.Source.Name != clone.Name2) throw new ValidationException("复制实例没有独立 Asset 边界。");
                 var duplicate = Capture(cloneNode);
                 var proposed = InstanceBindingRules.BindDuplicate(plan.Before, plan.Parent, plan.Original, duplicate, operation.Resolve, plan.ReuseSlotId);
-                if (RequiredSlotCapacity(plan.Parent.SourcePath, proposed) != plan.RequiredSlots)
+                if (RequiredSlotCapacity(operation.Resolve(plan.Parent).Source.Model, proposed, operation.Resolve) != plan.RequiredSlots)
                     throw new ValidationException("槽位占用已经变化，请重新生成原位复制计划。");
                 if (!Equals(app.ActiveDoc, _document) || Current.ConfigurationId != plan.ConfigurationId || Revision != plan.Revision)
                     throw new ValidationException("原位复制期间装配配置或关系已改变。");
@@ -507,12 +545,23 @@ namespace SolidWorksAssetExporter.AddIn
         internal static ExportNode ValidateEndpoint(BindingEndpoint endpoint, ExportNode node)
         {
             InstanceBindingRules.RequireAsset(node);
-            if (IdentityService.AssetIdentitySeed(node.Source.Model) != endpoint.SourceIdentity ||
-                !string.Equals(((SwCadNode)node.Source).SourcePath, endpoint.SourcePath, StringComparison.OrdinalIgnoreCase))
-                throw new ValidationException("引用失效：[" + endpoint.DisplayPath + "] 的源模型已被替换，请解除后重新绑定。");
+            var model = node.Source.Model;
+            ValidateResolvedSource(endpoint, model);
             // Use fresh file-level business metadata, not the classification-only subset.
-            node.Properties = PropertyRules.Merge(node.Source.Model);
+            node.Properties = PropertyRules.Merge(model);
             return node;
+        }
+
+        // ResolveComponent has already checked the stored reference and complete ancestor context.
+        internal static void ValidateResolvedSource(BindingEndpoint endpoint, ModelDescriptor model)
+        {
+            if (IdentityService.AssetIdentitySeed(model) != endpoint.SourceIdentity)
+                throw new ValidationException("引用失效：[" + endpoint.DisplayPath + "] 的源模型已被替换，请解除后重新绑定。");
+            if (string.Equals(model.FullPath, endpoint.SourcePath, StringComparison.OrdinalIgnoreCase)) return;
+            if (!model.IsSaved || string.IsNullOrWhiteSpace(model.FullPath) || string.IsNullOrWhiteSpace(model.InternalCreationTime) ||
+                string.IsNullOrWhiteSpace(model.FileName) ||
+                !string.Equals(Path.GetFileName(endpoint.SourcePath), model.FileName, StringComparison.OrdinalIgnoreCase))
+                throw new ValidationException("引用失效：[" + endpoint.DisplayPath + "] 无法核实迁移后的源模型身份，请检查当前引用。");
         }
         internal Func<BindingEndpoint, ExportNode> CreateResolver(AssemblyExportPlan plan)
         { return CacheResolver(endpoint => Resolve(endpoint, plan)); }

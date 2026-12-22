@@ -36,7 +36,7 @@ namespace SolidWorksAssetExporter.AddIn
             { "thread", "螺纹" }, { "press_fit", "压入配合" }, { "snap_fit", "卡扣" },
             { "loose", "松配合" }, { "tight", "紧配合" }
         };
-        private readonly Action<InterfaceEditorItem> _validate;
+        private readonly Action<InterfaceEditorItem, IDictionary<string, string>> _validate;
         private readonly Func<BindingEndpoint, string> _readConnection;
         private readonly Action _onSaved;
         private readonly SharedInterfaceCatalog _catalog = new SharedInterfaceCatalog();
@@ -67,7 +67,7 @@ namespace SolidWorksAssetExporter.AddIn
 
         internal bool SavedAny { get; private set; }
 
-        internal InterfacePropertiesDialog(IList<InterfaceEditorItem> assets, Action<InterfaceEditorItem> validate,
+        internal InterfacePropertiesDialog(IList<InterfaceEditorItem> assets, Action<InterfaceEditorItem, IDictionary<string, string>> validate,
             Func<BindingEndpoint, string> readConnection, Action onSaved)
         {
             _validate = validate;
@@ -238,7 +238,7 @@ namespace SolidWorksAssetExporter.AddIn
             if (HasChanges(ReadSaved(_current), ReadDraft(), false) &&
                 MessageBox.Show(this, "放弃所选资产的未保存草稿并重新读取？", "重新读取文件属性",
                     MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
-            _validate(_current);
+            _validate(_current, null);
             _current.Asset.Reload();
             _drafts.Remove(_current);
             var draft = NewDraft(_current);
@@ -322,7 +322,7 @@ namespace SolidWorksAssetExporter.AddIn
         {
             if (_current == null || _current.Children == null || _current.Children.Count == 0)
                 throw new ValidationException("该资产没有可生成建议的直接子组件。");
-            _validate(_current);
+            _validate(_current, null);
             var connections = new List<string>();
             var missing = new List<string>();
             foreach (var child in _current.Children.GroupBy(endpoint => endpoint.SourcePath, StringComparer.OrdinalIgnoreCase).Select(group => group.First()))
@@ -410,7 +410,7 @@ namespace SolidWorksAssetExporter.AddIn
                 var currentVersion = item.Asset.Snapshot.Version;
                 var changes = Changes(item, draft, currentVersion, true);
                 if (changes.Count == 0) return;
-                _validate(item);
+                _validate(item, changes);
                 if (item.Asset.SourceSnapshot == null) item.Asset.Reload(item.Asset.Snapshot);
                 item.Asset.ValidateForSave(changes);
 
@@ -429,7 +429,7 @@ namespace SolidWorksAssetExporter.AddIn
                     _status.Text = "已保留草稿。";
                     return;
                 }
-                _validate(item);
+                _validate(item, changes);
                 item.Asset.Save(changes);
                 SavedAny = true;
                 _drafts.Remove(item);

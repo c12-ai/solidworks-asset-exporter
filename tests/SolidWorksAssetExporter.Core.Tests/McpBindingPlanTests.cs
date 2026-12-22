@@ -17,6 +17,113 @@ namespace SolidWorksAssetExporter.Core.Tests
             Run("MCP binding apply rejects a stale source before any writes", McpBindingStalePlan);
             Run("MCP can reuse an existing slot and persists the slot and offsets", McpBindingReuseSlot);
             Run("MCP binding add measures slots without inferring design capacity", McpBindingDesignCapacity);
+            Run("MCP interface edits protect all occurrences and list the affected paths and values", McpInterfaceBindingProtection);
+            Run("MCP interface edits recheck the counterpart after registry lookups", McpInterfaceCounterpartChanged);
+            Run("MCP interface edits and binding plans protect stored configurations", McpInterfaceConfigurationProtection);
+            Run("Unsaved binding deletions cannot bypass a source interface check", delegate {
+                using (var fixture = new McpPlanFixture())
+                {
+                    fixture.BindTubes();
+                    var operation = new SwBindingEndpoints(new SldWorks { ActiveDoc = fixture.Assembly }, fixture.Session);
+                    var child = operation.Resolve(fixture.Session.Current.Relations.First().Child);
+                    var asset = new InterfaceAsset((SwCadNode)child.Source);
+                    asset.Reload();
+                    var edits = InterfaceEditRules.Changes(asset.Snapshot, "试管-D18", null, null, 1, true);
+                    fixture.Session.Commit(new List<InstanceBinding>());
+                    True(fixture.Session.Pending);
+                    Throws<ValidationException>(() => asset.ValidateBindings(fixture.Session, operation.Resolve, edits));
+                    Equal(0, fixture.RegistryReads);
+                    Equal(0, fixture.Child.SaveCount);
+                }
+            });
+            Run("MCP binding plan requires a receiving asset to have its own connection", delegate {
+                using (var fixture = new McpPlanFixture())
+                {
+                    fixture.Parent.Properties.Remove(PropertyRules.ConnectionInterface);
+                    True(fixture.Rejection("binding_plan", fixture.Request()).Contains("connection_interface"));
+                    Equal(0, fixture.RegistryReads);
+                    Equal(0, fixture.Parent.SaveCount);
+                    Equal(0, fixture.Child.SaveCount);
+                }
+            });
+        }
+
+        private static void McpInterfaceBindingProtection()
+        {
+            using (var fixture = new McpPlanFixture())
+            {
+                fixture.BindTubes();
+                var child = fixture.Interfaces(false);
+                child["connection_interface"] = "试管-D18";
+                var failure = fixture.Rejection("asset_update_interfaces", child);
+                True(failure.Contains("配置 [A]") && failure.Contains("试管-D20") && failure.Contains("试管-D18"));
+                True(failure.Contains("接口不兼容") && failure.Contains(fixture.Child.GetPathName()));
+                foreach (var record in fixture.Session.Current.Relations)
+                    True(failure.Contains(record.Parent.DisplayPath) && failure.Contains(record.Child.DisplayPath));
+                var properties = AssetPropertyRequest(fixture, new Dictionary<string, object> { { "connection_interface", "试管-D18" } });
+                True(fixture.Rejection("asset_properties_plan", properties).Contains("接口不兼容"));
+                var parent = fixture.Interfaces(true);
+                parent["accepts_interfaces"] = new object[] { "Other" };
+                True(fixture.Rejection("asset_update_interfaces", parent).Contains("接口不兼容"));
+                Equal(0, fixture.RegistryReads);
+                Equal(0, fixture.Parent.SaveCount);
+                Equal(0, fixture.Child.SaveCount);
+                Equal("试管-D20", fixture.Child.Properties[PropertyRules.ConnectionInterface]);
+                parent["accepts_interfaces"] = new object[] { "试管-D20", "试管-D18" };
+                fixture.Call("asset_update_interfaces", parent);
+                fixture.Call("asset_update_interfaces", child);
+                Equal(1, fixture.Parent.SaveCount);
+                Equal(1, fixture.Child.SaveCount);
+                Equal("试管-D18", fixture.Child.Properties[PropertyRules.ConnectionInterface]);
+                Equal(2, fixture.Session.Current.Relations.Count);
+            }
+        }
+
+        private static void McpInterfaceCounterpartChanged()
+        {
+            using (var fixture = new McpPlanFixture())
+            {
+                fixture.BindTubes();
+                var child = fixture.Interfaces(false);
+                child["connection_interface"] = "Other";
+                fixture.DuringRegistryRead = () => fixture.Parent.Properties[PropertyRules.AcceptsInterfaces] = "试管-D20";
+                True(fixture.Rejection("asset_update_interfaces", child).Contains("接口不兼容"));
+                Equal(1, fixture.RegistryReads);
+                Equal(0, fixture.Child.SaveCount);
+                Equal("试管-D20", fixture.Child.Properties[PropertyRules.ConnectionInterface]);
+            }
+        }
+
+        private static void McpInterfaceConfigurationProtection()
+        {
+            using (var fixture = new McpPlanFixture())
+            {
+                fixture.BindTubes();
+                fixture.Assembly.Config.Id = 2;
+                fixture.Assembly.Config.Name = "B";
+                var child = fixture.Interfaces(false);
+                child["connection_interface"] = "试管-D18";
+                var failure = fixture.Rejection("asset_update_interfaces", child);
+                True(failure.Contains("配置 [A]") && failure.Contains("Tube-2") && failure.Contains("Rack-1"));
+                var properties = AssetPropertyRequest(fixture, new Dictionary<string, object> { { "connection_interface", "试管-D18" } });
+                True(fixture.Rejection("asset_properties_plan", properties).Contains("配置 [A]"));
+                // An external edit has removed an acceptance. The binding plan would add it back to the shared source.
+                fixture.Parent.Properties[PropertyRules.AcceptsInterfaces] = "Other";
+                var plan = fixture.Rejection("binding_plan", fixture.Request());
+                True(plan.Contains("配置 [A]") && plan.Contains("accepts_interfaces"));
+                Equal(plan, fixture.Rejection("binding_apply", fixture.Request("unused")));
+                Equal(0, fixture.RegistryReads);
+                Equal(0, fixture.Child.SaveCount);
+                Equal(0, fixture.Parent.SaveCount);
+                Equal(0, fixture.Session.Current.Relations.Count);
+                fixture.Assembly.Config.Id = 1;
+                fixture.Assembly.Config.Name = "A";
+                var parent = fixture.Interfaces(true);
+                parent["sync_accepts_from_bindings"] = true;
+                fixture.Call("asset_update_interfaces", parent);
+                Equal("Other;试管-D20", fixture.Parent.Properties[PropertyRules.AcceptsInterfaces]);
+                Equal(2, fixture.Session.Current.Relations.Count);
+            }
         }
 
         private static void McpBindingReuseSlot()
@@ -178,6 +285,7 @@ namespace SolidWorksAssetExporter.Core.Tests
             internal readonly SwInstanceBindings Session;
             internal readonly McpPlanPart Parent, Child;
             internal int RegistryReads;
+            internal Action DuringRegistryRead;
 
             internal McpPlanFixture()
             {
@@ -185,6 +293,7 @@ namespace SolidWorksAssetExporter.Core.Tests
                 Parent = new McpPlanPart(_directory, "rack.SLDPRT", "station");
                 Child = new McpPlanPart(_directory, "tube.SLDPRT", "movable");
                 Parent.Properties[PropertyRules.AcceptsInterfaces] = "Other";
+                Parent.Properties[PropertyRules.ConnectionInterface] = "rack.base";
                 Parent.Properties[PropertyRules.IsFixture] = "1";
                 var first = BindingSelectionComponent("Rack-1", Parent, null);
                 var second = BindingSelectionComponent("Tube-1", Child, null);
@@ -211,7 +320,28 @@ namespace SolidWorksAssetExporter.Core.Tests
                 var registry = new AssetRegistryDocument();
                 registry.Assets.Add(new AssetRegistration { Uuid = uuid.ToString("D"), Version = 1 });
                 _tools = new McpSolidWorksTools(new SldWorks { ActiveDoc = Assembly }, () => false,
-                    () => { RegistryReads++; return registry; }, _directory);
+                    () => { RegistryReads++; if (DuringRegistryRead != null) DuringRegistryRead(); return registry; }, _directory);
+            }
+
+            internal void BindTubes()
+            {
+                Child.Properties[PropertyRules.PartName] = "试管";
+                Child.Properties[PropertyRules.DesignPurpose] = "容纳样本";
+                Child.Properties[PropertyRules.ConnectionInterface] = "试管-D20";
+                Parent.Properties[PropertyRules.AcceptsInterfaces] = "Other;试管-D20";
+                var request = Request();
+                request.Remove("connection_interface");
+                request.Remove("slots_num");
+                Equal(2, Call("binding_add", request)["added"]);
+            }
+
+            internal Dictionary<string, object> Interfaces(bool parent)
+            {
+                return new Dictionary<string, object>
+                {
+                    { "document_path", Assembly.GetPathName() }, { "configuration", Assembly.Config.Name },
+                    { "instance", parent ? "Rack-1" : "Tube-1" }, { "source_path", (parent ? Parent : Child).GetPathName() }
+                };
             }
 
             internal Dictionary<string, object> Request(string token = null)

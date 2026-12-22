@@ -179,7 +179,9 @@ namespace SolidWorksAssetExporter.AddIn
 
         internal IEnumerable<BindingEndpoint> Siblings(BindingEndpoint seed)
         {
-            var source = (SwCadNode)Resolve(seed).Source;
+            var selected = Resolve(seed);
+            var source = (SwCadNode)selected.Source;
+            seed = Capture(selected);
             var parent = source.Component.GetParent() as Component2 ?? _root.Component;
             foreach (var sibling in (parent.GetChildren() as object[] ?? new object[0]).OfType<Component2>())
             {
@@ -202,9 +204,7 @@ namespace SolidWorksAssetExporter.AddIn
         {
             var asset = ResolveStoredOccurrence(endpoint);
             var source = (SwCadNode)asset.Source;
-            if (IdentityService.AssetIdentitySeed(source.ClassificationModel) != endpoint.SourceIdentity ||
-                !string.Equals(source.SourcePath, endpoint.SourcePath, StringComparison.OrdinalIgnoreCase))
-                throw new ValidationException("引用失效：[" + endpoint.DisplayPath + "] 的源模型已被替换，请解除后重新绑定。");
+            SwInstanceBindings.ValidateResolvedSource(endpoint, source.ClassificationModel);
             return asset;
         }
 

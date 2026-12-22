@@ -32,11 +32,11 @@ Agent 通过 `asset_update_interfaces` 维护资产文件级接口。启用 `syn
 
 总装配第三方流 `SWAssetExporter.Bindings.v1` 保存全部配置的关系。有共享槽位时使用存储格式 1.2，其余使用 1.1。读取端可打开此前带夹持状态的历史 1.3 流。配置使用 SW 的持久配置 ID 隔离。新建或复制配置时生成独立的配置 ID，改名保持同一 ID。配置 ID 的跨会话和改名语义见 [IConfiguration.GetID](https://help.solidworks.com/2022/english/api/sldworksapi/SolidWorks.Interop.sldworks~SolidWorks.Interop.sldworks.IConfiguration~GetID.html)。
 
-端点使用总装配上下文中的 GetPersistReference3/GetObjectByPersistReference3，不以导出 node.id、名字、UUID、距离进行恢复。解析成功后还校验完整祖先组件 ID 上下文及源文件身份/路径，不能确认时要求解除重绑。源路径与创建信息仅为替换检测的附加保护，不用于搜索替代实例。依据：[持久引用说明](https://help.solidworks.com/2019/english/api/sldworksapiprogguide/Overview/Persistent_Reference_IDs.htm)。
+总装配通过 GetPersistReference3 和 GetObjectByPersistReference3 恢复实例，随后核对祖先组件 ID 和源模型身份。目录变化时，已保存模型的文件名及 SOLIDWORKS 内部创建时间必须与记录一致。读取和导出保留原存储记录。活动配置按解析后的实例统计槽位，其他配置使用存储身份核查关联，不切换活动配置。仅凭文件名、距离或资产 UUID 无法恢复绑定。[持久引用说明](https://help.solidworks.com/2019/english/api/sldworksapiprogguide/Overview/Persistent_Reference_IDs.htm)
 
 只在 SaveToStorageNotify 中写入第三方流；成功写入且收到普通保存/另存为的 FileSavePostNotify 后才清除待保存状态。取消、写入失败和另存副本不确认原文档已保存。业务待保存状态优先于导出器内部解析 dirty 豁免。依据：[IGet3rdPartyStorage](https://help.solidworks.com/2021/english/api/sldworksapi/SOLIDWORKS.Interop.sldworks~SOLIDWORKS.Interop.sldworks.IModelDoc2~IGet3rdPartyStorage.html)。
 
-同一路径、同一源模型的替换操作能否在所有 SW 编辑方式下保留旧持久引用仍需专项验收；不承诺任意替换操作天然维持身份。Pack and Go/源文件改名、另存到其他目录后，路径保护可能要求显式重绑。新增/复制配置的 ID 隔离已在实机验证；复杂 PDM 与多 SW 版本未声明支持。
+改名、替换或重组装配后，身份不明确的端点需要复核。无法排除其他配置受影响时，接口编辑中止。新增或复制配置的 ID 隔离已有实机记录，复杂 PDM 操作与跨 SOLIDWORKS 版本迁移仍需独立验证。
 
 ## 导出文件
 

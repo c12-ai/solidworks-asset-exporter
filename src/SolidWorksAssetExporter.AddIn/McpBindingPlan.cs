@@ -118,20 +118,11 @@ namespace SolidWorksAssetExporter.AddIn
             };
             foreach (var child in group.Item2)
                 InstanceBindingRules.ValidateConnection(resolve(group.Item1), resolve(child));
-            foreach (var record in records)
-            {
-                var originalParent = operation.Resolve(record.Parent);
-                var originalChild = operation.Resolve(record.Child);
-                var nextParent = resolve(record.Parent);
-                var nextChild = resolve(record.Child);
-                if (ReferenceEquals(nextParent, originalParent) && ReferenceEquals(nextChild, originalChild)) continue;
-                try { InstanceBindingRules.ValidateConnection(originalParent, originalChild); }
-                catch (ValidationException) { continue; }
-                InstanceBindingRules.ValidateConnection(nextParent, nextChild);
-            }
+            foreach (var source in sources.Values)
+                source.Asset.ValidateBindings(session, operation.Resolve, source.Changes);
             var reuseSlot = (string)McpProtocol.Value(args, "reuse_slot_from_binding_id");
             var proposed = InstanceBindingRules.Apply(records, group.Item1, group.Item2, resolve, false, reuseSlot);
-            var requiredSlots = session.RequiredSlotCapacity(parentSource.Asset.Path, proposed);
+            var requiredSlots = session.RequiredSlotCapacity(parent.Source.Model, proposed, operation.Resolve);
             var occupiedSlots = SwInstanceBindings.CountBoundSlots(proposed.Where(record => resolve(record.Parent).Id == parent.Id));
             var capacity = requestedCapacity ?? PropertyRules.ReadSlotCapacity(parentSource.Asset.Snapshot.Values);
             var plannedSlots = proposed.Where(record => record.SlotId != null && record.Parent.Context == group.Item1.Context).ToArray();
@@ -209,12 +200,14 @@ namespace SolidWorksAssetExporter.AddIn
                 RequireContext(doc, args);
                 if (doc.GetUpdateStamp() != stamp || IsDirty(doc) || session.Revision != plan.Revision)
                     throw new ValidationException("查询发布版本期间装配已改变，请重新调用 binding_plan。");
+                var operation = new SwBindingEndpoints(_app, session, _coordinator.MutationTracker);
                 foreach (var source in sources)
                 {
                     var next = InterfaceEditRules.NextVersionIfPublished(registry.Assets, source.Uuid, source.Asset.Snapshot.Version);
                     if (next.HasValue)
                         foreach (var edit in InterfaceEditRules.VersionChanges(source.Asset.Snapshot, next.Value))
                             source.Changes[edit.Key] = edit.Value;
+                    source.Asset.ValidateBindings(session, operation.Resolve, source.Changes);
                     source.Asset.ValidateForSave(source.Changes);
                 }
             }

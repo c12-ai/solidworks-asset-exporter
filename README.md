@@ -17,6 +17,14 @@
 
 当前源码的机器人引用规则以 [Robot Asset 引用协议](docs/ROBOT_ASSET_REFERENCE_PROTOCOL.md) 为准；下方 `v1.0.5` 升版说明保留历史发布行为，不表示旧引用格式仍受支持。
 
+## v1.1.0 版本说明
+
+AddIn 和 Core 文件版本为 `1.1.0.6`，COM 标识与承载关系格式保持不变。安装包包含同次构建的 MCP 和配套技能。
+
+- 整套文件迁移后，插件按持久引用、祖先组件 ID、文件名及内部创建时间核对源模型。槽位统计和属性修改检查覆盖已核实的迁移实例。
+- 新建或修改普通资产的机械接收接口时，资产须有自身安装接口，固定工位也适用。已注册且内容匹配的旧资产允许复用。接口名保留 UUID 格式及既有匹配规则。
+- 接口编辑在保存前检查受影响的绑定。预览存在阻断错误时，界面和 MCP 均禁止导出。工位直属结构保留工位父级，装配包仍须通过候选预检后才写入。
+
 ## 当前实现范围
 
 - 两阶段分类；Asset 硬边界短路，非 Asset 装配层级递归拆到叶节点。
@@ -304,7 +312,7 @@ python -B -m unittest discover -s tests -p test_robot_asset_reference.py -v
 powershell -ExecutionPolicy Bypass -File .\scripts\build-core.ps1 -Configuration Release
 powershell -ExecutionPolicy Bypass -File .\scripts\verify-addin-contract.ps1 -Configuration Release
 powershell -ExecutionPolicy Bypass -File .\scripts\build-addin.ps1 -Configuration Release
-powershell -ExecutionPolicy Bypass -File .\scripts\new-release-package.ps1 -Version v1.0.5
+powershell -ExecutionPolicy Bypass -File .\scripts\new-release-package.ps1 -Version v1.1.0
 ```
 
 `verify-addin-contract.ps1` 使用 `InteropStubs.cs`，只验证没有 SOLIDWORKS 的代码契约；输出固定隔离到 `bin\Contract-<Configuration>`，不得作为安装 DLL。`build-addin.ps1` 才会生成可由 SOLIDWORKS 加载的正式 `bin\Release`。打包脚本会检查 Add-in 必须引用真实的 `SolidWorks.Interop.sldworks`、`SolidWorks.Interop.swconst` 和 `SolidWorks.Interop.swpublished`，并拒绝任何在 DLL 内嵌入测试桩接口的构建。

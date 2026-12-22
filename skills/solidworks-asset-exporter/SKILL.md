@@ -77,9 +77,15 @@ description: 用 solidworks-assets MCP 在 SOLIDWORKS 装配中识别独立 Asse
 - 导出预检会对缺少容量声明的固定夹具、接受机械接口的资产和已有绑定子级的资产提示 `slot_capacity_undeclared`，并在机械兼容接口与零容量并存时提示 `zero_capacity_with_mechanical_interfaces`。已核实没有独立槽位时填写 `0`。机械固定的工具属于工具侧快换总成时，该总成保留机械接口并可声明零个独立槽位。容纳能力使用 `can_hold_contents`，实际绑定超出容量时仍逐实例核对。
 - 用实际摆位下的实体、有效配合和安装面核对代表父子件是否直接接触。发现可验证的非预期间隙或穿透时，记录完整实例和量测值，请人工检查。已知装配留隙、过盈或螺纹配合须依工程证据判断。包围盒只能筛选候选，不能证明实体接触或穿透；几何无法取得时记为未确认。
 
+## 迁移与接口变更
+
+- 整套模型迁移后，先确认总装和配置，再读取绑定。持久引用、祖先 ID、文件名和内部创建时间共同用于核实当前源模型。核对迁移前后的绑定数、共享槽数、`occupied_slots` 和 `required_slots`。无法核实时记录受影响的配置及完整实例路径，不按同名件自动重绑。
+- 新建普通资产、增改接收接口或建立需要追加接收接口的绑定前，先核实接收方自身的 `connection_interface`。缺少安装依据时保留已有数据并报告缺项。历史接口名称可为 UUID，按原有名称匹配，禁止仅因格式进行替换。已注册且内容匹配的缺项版本可复用。
+- 文件级接口影响同源实例。修改前核对已存配置和现有父子关系。出现不兼容或其他配置关联无法核实时，记录配置、实例、修改前后接口和阻断原因。禁止通过删除绑定或清空兼容项绕过检查。
+
 ## 验证与发布
 
 - 写入前核对 CAD 文档已保存。碰到未保存修改或只读文件，报告具体路径。`binding_apply` 会重新校验。引用失效时，先确认该实例在目标配置中的抑制状态、源文件、完整路径、配合和安装位姿，再修复关系。遇到计划失效或写入中断，核对已保存文件，重新读取属性和关系后再试。
-- 导出前用 `binding_list` 检查端点、接口和单父级约束，再用 `asset_export_preview` 核对范围、版本和诊断。预览会读取万象注册表。`asset_export` 使用插件已保存的目录和发布配置，维护必要版本并再次校验。通过预检后用 `export_project` 指定装配包范围。发布时传 `upload: true`，保留并报告非阻断提醒。
-- 仅在用户明确要求提交解析时启用 `notify_assembly_parser`，核对已配置的 239 地址和已有项目编号。普通上传先确认解析通知开关为关闭。Data Service 确认引用资产和装配包上传后，插件先执行 239 预检，结论为 `pass` 才提交 `/events`。`reject`、`needs_review` 或失败时报告预检状态、收到的 `preflight_id` 和发现，保留已上传文件。已上传版本需要单独预检时，使用 `asset_upload_preflight`，指定 `assembly_uuid`、`assembly_version`，可指定 `project_code`，重试同一次请求时复用 `idempotency_key`。独立调用只提交预检。
-- 检查 `exported`、`upload` 和 `upload_error`，从上传日志确认 HTTP 状态和时间。报告 assembly UUID、版本、NAS 路径和文件数，分别说明上传、239 预检和解析通知结果。预检 HTTP `202` 表示请求受理。如按授权提交解析，另报通知的目标地址、时间和 HTTP 状态，通知收到 `202` 时附 `event_id`。要求核验远端时，通过现有万象接口读回报告、关系文件和 XML，核对版本、数量和 SHA-256。装配包布局父级与业务承载父级分别从 XML 和关系文件读取，原生 CAD 父级以 SOLIDWORKS 为准。
+- 导出前用 `binding_list` 检查端点、接口和单父级约束，再用 `asset_export_preview` 核对范围、版本和诊断。存在阻断错误时停止导出。`asset_export` 使用 `export_project` 指定装配包范围，本地导出传 `upload: false`。预览和本地导出仍会查询注册表，导出可保存版本属性。严格离线验收使用隔离副本及本地模拟服务。
+- 获准发布时传 `upload: true`。装配包发布先处理引用资产，再对候选 ZIP 的报告、XML 和关系文件执行 239 预检。只有 `completed` 且 `pass` 才写入整包。拒绝、待复核或服务失败时保留本地包及已发布资产，报告预检状态、`preflight_id` 和发现。写入后报告实际结果。只有明确要求解析时才开启插件内的自动解析选项，普通上传保持关闭。已上传版本的 `asset_upload_preflight` 为独立复查，按原编号、版本和 `idempotency_key` 重试。
+- `exported=true` 表示本地导出完成。发布结果需同时核对 `upload_error`、`upload.AssemblyPreflight`、`upload.AssemblyPreflightError` 和 `upload.RemoteProjectDirectory`。报告装配 UUID、版本、文件数、时间和 HTTP 状态。解析受理另报任务与事件编号，HTTP 202 仅表示受理。要求远端复核时按固定版本回读并核对文件摘要。XML 布局、业务承载和原生 CAD 父级分别核验。
